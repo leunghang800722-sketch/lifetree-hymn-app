@@ -4,11 +4,10 @@
 // 完全唔碰嗰個檔)。fs 讀寫 best-effort try/catch,失敗都唔可以累到 /warm
 // route 本身(呢度純粹側寫觀察用嘅記錄)。
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const WARM_LOG_PATH = path.join(__dirname, '..', 'data', 'warm-daily.json');
+const WARM_LOG_PATH = path.join(storageRoot, 'data', 'warm-daily.json');
 const MAX_IDS_PER_DAY = 50;
 const KEEP_DAYS = 3;
 

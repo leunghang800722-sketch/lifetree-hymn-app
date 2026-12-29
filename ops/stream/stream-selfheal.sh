@@ -281,16 +281,59 @@ supervision() {
   { echo ""; echo "$1"; [[ -n "${2:-}" ]] && echo "$2"; } >> "$LOG"
 }
 
-# ── Layer B(直打 googlevideo)/ Layer A(經 backend)重驗 helper ──────
+# ── Layer B(直打 googlevideo,含 mn= 主幹備用切換)/ Layer A(經 backend)重驗 helper ──────
+curl_midrange_with_mn_failover() { # $1=url $2=range $3=timeout
+  local u="$1" rng="$2" to="$3" c alt
+  c=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$to" -r "$rng" "$u" 2>/dev/null)
+  if [[ "$c" == "206" ]]; then echo "$c"; return 0; fi
+  if [[ "$c" == "403" || "$c" == "000" || -z "$c" ]]; then
+    while IFS= read -r alt; do
+      [[ -n "$alt" ]] || continue
+      local c2
+      c2=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -r "$rng" "$alt" 2>/dev/null)
+      if [[ "$c2" == "206" ]]; then echo "$c2"; return 0; fi
+      [[ -n "$c2" && "$c2" != "000" ]] && c="$c2"
+    done < <(/usr/bin/python3 - "$u" <<'PY' 2>/dev/null
+import re, sys, urllib.parse
+u = sys.argv[1].strip()
+p = urllib.parse.urlsplit(u)
+m = re.match(r'^(rr\d+)---([a-z0-9-]+)\.googlevideo\.com$', p.hostname or '', re.I)
+if not m: sys.exit(0)
+orig_rr = m.group(1).lower()
+q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+mns = [x.strip().lower() for x in (q.get('mn', [''])[0]).split(',') if re.match(r'^[a-z0-9-]+$', x.strip().lower())]
+seen, out = {(p.hostname or '').lower()}, []
+def add(rr, sn):
+    if len(out) >= 3: return
+    h = f"{rr}---{sn}.googlevideo.com"
+    if h in seen: return
+    seen.add(h)
+    q2 = dict(q)
+    if 'fallback_count' not in q2: q2['fallback_count'] = ['1']
+    nq = urllib.parse.urlencode(q2, doseq=True)
+    out.append(urllib.parse.urlunsplit((p.scheme, h, p.path, nq, p.fragment)))
+for sn in mns[1:]:
+    for rr in (orig_rr, 'rr1', 'rr2', 'rr3'):
+        add(rr, sn)
+if mns and orig_rr != 'rr1':
+    add('rr1', mns[0])
+print('\n'.join(out))
+PY
+    )
+  fi
+  echo "$c"
+}
+
 verify_layer_b() {
   local m=0 mf=0 yid url code
   for yid in "${YT_IDS[@]}"; do
     url=$(run_capped "$RESOLVE_TIMEOUT" "$YTDLP_LINK" -f "bestaudio[ext=m4a]/bestaudio" \
+          -4 --extractor-args "youtube:player_client=web_music;skip=hls,translated_subs" \
           --get-url --no-playlist "https://www.youtube.com/watch?v=$yid" | head -1)
     if [[ "$url" != http* ]]; then mf=$((mf+1)); say "  [verifyB] $yid → resolve FAIL"; continue; fi
     if [[ $SH_TEST -eq 1 ]]; then code=$(${SELFHEAL_CDN_FETCH_CMD:-_sh_cdn_stub} "$url" "$MID_RANGE" 2>/dev/null)   # 測試模式:唔直打 googlevideo
     else
-    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$CURL_TIMEOUT" -r "$MID_RANGE" "$url" 2>/dev/null)
+    code=$(curl_midrange_with_mn_failover "$url" "$MID_RANGE" "$CURL_TIMEOUT")
     fi
     say "  [verifyB] $yid → HTTP ${code:-timeout}"
     [[ "$code" == "206" ]] && m=$((m+1)) || mf=$((mf+1))
@@ -334,7 +377,7 @@ fi
 # 計法見 stream-botcheck-count.py)。再要求 Layer B 自己都死(healthy_b==0):直打 resolve 仲通嘅話 bot-check 行只係舊尾巴,照舊走①/②/③。
 # 第二輪 #8:證據 = backend log 計數 + healthcheck Layer B 自己 stderr 嘅 bot-check 命中數(state.botcheckB;backend log 睇唔到 healthcheck 自己嘅 resolve);
 # 並要求 Layer B 失敗以 resolve-fail 為主(resolve-fail 數 >= 403 數,且 >=1)——真 yt-dlp 過舊(B resolve 得、URL 403)加背景噪音唔會誤判④。
-botN=0; botB=0; botL=0
+botN=0; botB=0; botL=0; botCd=0
 if (( healthy_b == 0 )); then
   botN="$(python3 "$REPO/ops/stream/stream-botcheck-count.py" "$BOTLOG" "${SELFHEAL_BOTCHECK_MIN:-30}" 2>/dev/null)"
   [[ "$botN" =~ ^[0-9]+$ ]] || botN=0
@@ -344,12 +387,20 @@ import json
 try: print(int(json.load(open('$HEALTH_STATE')).get('botcheckB',0)))
 except Exception: print(0)" 2>/dev/null)"
   [[ "$botB" =~ ^[0-9]+$ ]] || botB=0
+  botCd="$(python3 -c "
+import json, time
+try:
+    d = json.load(open('$HEALTH_STATE'))
+    print(1 if int(d.get('bSkipped', 0) or 0) == 1 and int(d.get('botCooldownUntil', 0) or 0) > int(time.time()) else 0)
+except Exception:
+    print(0)" 2>/dev/null)"
+  [[ "$botCd" =~ ^[0-9]+$ ]] || botCd=0
   botN=$(( botN + botB ))
   rfN=$(printf '%s' "$detail" | grep -o 'B:[^: ]*:resolve-fail' | wc -l | tr -d ' ')
   f403N=$(printf '%s' "$detail" | grep -o 'B:[^: ]*:403' | wc -l | tr -d ' ')
-  (( rfN >= 1 && rfN >= f403N )) || botN=0
+  (( (rfN >= 1 && rfN >= f403N) || botCd == 1 )) || botN=0
 fi
-if (( botN >= ${SELFHEAL_BOTCHECK_MIN_HITS:-3} )); then
+if (( botN >= ${SELFHEAL_BOTCHECK_MIN_HITS:-3} )) || (( healthy_b == 0 && (botCd == 1 || (botB >= 2 && rfN >= 2 && rfN >= f403N)) )); then
   form="④出口IP被bot-check"
 elif (( midfail >= 2 )); then
   form="①yt-dlp"

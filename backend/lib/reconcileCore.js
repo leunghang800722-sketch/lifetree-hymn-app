@@ -15,16 +15,15 @@
 import { exec as execCb } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { query, isCompilation, isNonWorship, isInSongDurationBand } from './hymnDb.js';
 import { YTDLP } from './ytdlpBin.js';
 
 const exec = promisify(execCb);
 export const ENUM_DEPTH = 3000; // 遠超任何現有頻道嘅片量(最大 Asia for JESUS ~1424)
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const MISSING_CACHE_PATH = path.join(__dirname, '..', 'cache', 'reconcile-missing.json');
+export const MISSING_CACHE_PATH = path.join(storageRoot, 'cache', 'reconcile-missing.json');
 
 export function loadMissingCache() {
   try {

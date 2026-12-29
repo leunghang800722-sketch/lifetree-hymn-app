@@ -27,7 +27,7 @@ def main():
     except Exception:
         print(0); return
     anchor = re.compile(r'^\[[A-Za-z]+\] (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)')
-    ev = re.compile(r"Sign in to confirm you.{1,3}re not a bot|LOGIN_REQUIRED|bot-check 偵測到")
+    ev = re.compile(r"Sign in to confirm you.{1,3}re not a bot|LOGIN_REQUIRED|bot-check 偵測到|yt-dlp rate-limit 冷卻中")
     prev = None; n = 0
     for line in raw.splitlines():
         m = anchor.match(line)

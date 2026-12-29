@@ -5,16 +5,15 @@
 
 import initSqlJs from 'sql.js';
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { exec as execCb } from 'child_process';
 import { promisify } from 'util';
 import { YTDLP } from './ytdlpBin.js';
 
 const exec = promisify(execCb);
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const DB_PATH = path.join(__dirname, '..', 'hymns.db');
+export const DB_PATH = path.join(storageRoot, 'hymns.db');
 
 export async function openDb() {
   const SQL = await initSqlJs();
@@ -422,7 +421,7 @@ export function passesTitlePositiveSignal(title = '') {
 // 嘅片。呢個負面快取獨立於 `resolveAudio.js` 嗰個 15 分鐘 `failCache`(嗰個
 // 係短暫、俾單一 process 用嚟避免重複打 YouTube;呢個係跨 run 持久化落碟、
 // 以「累計失敗次數」判斷,少過 3 次可能係暫時性故障唔算數,夠 3 次先冷卻 7 日)。
-const DISCOVER_FAIL_CACHE_PATH = path.join(__dirname, '..', 'cache', 'discover-fail-cache.json');
+const DISCOVER_FAIL_CACHE_PATH = path.join(storageRoot, 'cache', 'discover-fail-cache.json');
 const DISCOVER_FAIL_THRESHOLD = 3;
 const DISCOVER_FAIL_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000; // 7 日
 
@@ -473,7 +472,7 @@ export function clearDiscoverFailure(youtubeId) {
 // 嘅 CantonHymn/同心圓/新心)嘅 slot。連續 8 個 tick(約 2 個鐘)都
 // tried=0 且 added=0,就冷卻 24 小時唔再入選;頻道出新片(reconcile 見到
 // 官方數變/有新欠收)會自動解凍(見 `reconcileChannels.js`)。
-const CHANNEL_COOLDOWN_PATH = path.join(__dirname, '..', 'cache', 'channel-cooldown.json');
+const CHANNEL_COOLDOWN_PATH = path.join(storageRoot, 'cache', 'channel-cooldown.json');
 const ZERO_YIELD_THRESHOLD = 8;
 const ZERO_YIELD_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 小時
 

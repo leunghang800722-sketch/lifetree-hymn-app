@@ -33,10 +33,9 @@
 //      淨係喺 event loop 自然清空(process 準備正常結束)先會 fire,同
 //      opsMetrics.js 已有嘅同類設計一致。
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // DEEP-AUDIT-W1-EXEC-20260906 §2.2 harness 測試座:兩個 env override,預設
 // 行為完全唔變(冇設 env 就同之前一樣)。俾 H-B1/H-B2/H-B4 嘅隔離 harness
@@ -45,7 +44,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // (呢個目錄本身仲要俾 `ops/perf/classify-devices.mjs` 讀嚟做 1E 對數)。
 export const CLIENT_LOG_DIR = process.env.CLIENT_LOG_DIR_OVERRIDE
   ? path.resolve(process.env.CLIENT_LOG_DIR_OVERRIDE)
-  : path.join(__dirname, '..', 'logs', 'client-log');
+  : path.join(storageRoot, 'logs', 'client-log');
 
 // 保留幾多日嘅檔案——要求話「最少要撐到7日資料唔清」,呢度留寬鬆啲。
 export const RETENTION_DAYS = 14;

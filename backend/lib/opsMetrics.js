@@ -24,11 +24,10 @@
 // backend server process** 會 call `enablePersistence()`;其他 process 照數落
 // memory(零成本),行完就散,唔會掂個檔。
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const METRICS_DIR = path.join(__dirname, '..', 'logs', 'metrics');
+const METRICS_DIR = path.join(storageRoot, 'logs', 'metrics');
 const METRICS_FILE = path.join(METRICS_DIR, 'ops-metrics.json');
 const METRICS_TMP = METRICS_FILE + '.tmp';
 const METRICS_BAK = METRICS_FILE + '.bak';

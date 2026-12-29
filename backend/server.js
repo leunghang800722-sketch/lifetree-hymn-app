@@ -6,14 +6,23 @@
 // side-effect 要喺 authSecret.js/otpAuth.js 讀 process.env.JWT_SECRET/
 // TWILIO_* 之前行完)。
 import './lib/dotenv.js';
+import dns from 'node:dns';
+import net from 'node:net';
+
+// Avoid hitting dead IPv6 routes (EHOSTUNREACH under VPN) and Happy Eyeballs
+// AggregateError("fetch failed") spikes on googlevideo CDN edges.
+try {
+  dns.setDefaultResultOrder('ipv4first');
+  net.setDefaultAutoSelectFamily?.(false);
+} catch (_) {}
 import express from 'express';
 import cors from 'cors';
 import compression from 'compression';
 import initSqlJs from 'sql.js';
 import fs from 'fs';
 import zlib from 'zlib';
+import { storageRoot } from './lib/storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import homeRoutes from './routes/home.js';
 import searchRoutes from './routes/search.js';
 import categoryRoutes from './routes/category.js';
@@ -21,7 +30,8 @@ import audioRoutes from './routes/audio.js';
 import authRoutes from './routes/auth.js';
 import otpAuthRoutes from './routes/otpAuth.js';
 import meRoutes from './routes/me.js';
-import streamRoutes from './routes/stream.js';
+import { observeGrant } from './lib/observeGrant.js';
+import streamRoutes, { isRealPlayerActive } from './routes/stream.js';
 import hlsRoutes, { getPlaylistCacheSize } from './routes/hls.js';
 import adminRoutes from './routes/admin.js';
 import shareRoutes from './routes/share.js';
@@ -29,7 +39,7 @@ import friendsRoutes from './routes/friends.js';
 import invitesRoutes from './routes/invites.js';
 import clientLogRoutes, { getClientLogRateMapSize } from './routes/clientLog.js';
 import presenceRoutes from './routes/presence.js';
-import { resolveAudioUrl, refreshAudioUrl, preVerifyUrl, cache, failCache, anyStreaming, isStreaming, getBufferCacheStats, setPinnedIds } from './lib/resolveAudio.js';
+import { resolveAudioUrl, refreshAudioUrl, preVerifyUrl, cache, failCache, anyStreaming, isStreaming, isForegroundResolving, getBufferCacheStats, setPinnedIds, isRateLimitCooldownActive, isRateLimitError } from './lib/resolveAudio.js';
 import { YTDLP } from './lib/ytdlpBin.js';
 import { getUserDb } from './lib/userDb.js';
 import { getDb, getDataVersion, DB_PATH, maybeReload } from './lib/serverDb.js';
@@ -37,7 +47,6 @@ import { getWarmCandidates } from './lib/warmLog.js';
 import { getHotIds } from './lib/hotIds.js';
 import { enablePersistence as enableOpsMetrics, recordKeepWarmTick } from './lib/opsMetrics.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -109,12 +118,34 @@ app.use(express.json());
 // 排除 `/api/stream`、`/api/hls`(已經有自己成套遙測,呢度加多一行只會
 // 洗版)同 `/api/client-log`(佢自己就係一條 log route,再幫佢 log 一次
 // 冇意思)。
+const SENTINEL_YOUTUBE_IDS = ['PG_J_0gsMXA', '7UkwavM5L1E', '2GbxXhvdhhA'];
+const coreKeepWarmIds = new Set(SENTINEL_YOUTUBE_IDS);
+const USER_IDLE_WINDOW_MS = Number(process.env.KEEPWARM_USER_IDLE_MS || 2 * 60 * 60 * 1000);
+let lastUserAppSeenAt = 0;
+
+function markRealUserApiActivity(req) {
+  const ua = String(req.headers['user-agent'] || '');
+  if (/^(?:curl|node|undici)(?:\/|$)/i.test(ua)) return;
+  const p = req.path || '';
+  if (p === '/api/health' || p.startsWith('/api/admin') || p.startsWith('/api/internal')) return;
+  lastUserAppSeenAt = Date.now();
+}
+
+function isUserRecentlyActive(now = Date.now()) {
+  if (anyStreaming() || isRealPlayerActive() || isForegroundResolving()) {
+    lastUserAppSeenAt = now;
+    return true;
+  }
+  return lastUserAppSeenAt > 0 && (now - lastUserAppSeenAt) < USER_IDLE_WINDOW_MS;
+}
+
 app.use((req, res, next) => {
   const p = req.path; // 一定要即刻讀、存落 local var——Express router 派發去
   // sub-router 嗰陣會就地改咗 req.url(裁走 mount prefix),完咗又冇 next()
   // 落嚟就唔會復原,遲啲先讀 req.path 會攞到裁剩嗰截(例如
   // `/api/home/daily-verse` 變咗 `/daily-verse`),見 harness 實測抓到。
   if (!p.startsWith('/api/')) return next();
+  markRealUserApiActivity(req);
   // ADMIN-PRESENCE-EXEC-20260905 §2 A-3 —— 心跳每 60 秒一個(每部裝置),
   // 同 client-log 一樣加呢度會即刻洗版,唔幫手。
   if (p.startsWith('/api/stream') || p.startsWith('/api/hls') || p.startsWith('/api/client-log') || p === '/api/presence/heartbeat') return next();
@@ -222,7 +253,7 @@ presenceRoutes(app); // Admin「在線」頁(ADMIN-PRESENCE-EXEC-20260905)——
 // /壞 JSON 就 fallback 返 "Odely.apk"(唔准 crash)。
 function buildApkFilename() {
   try {
-    const raw = fs.readFileSync(path.join(__dirname, 'public', 'app-version.json'), 'utf8');
+    const raw = fs.readFileSync(path.join(storageRoot, 'public', 'app-version.json'), 'utf8');
     const manifest = JSON.parse(raw);
     const versionName = typeof manifest?.versionName === 'string' ? manifest.versionName.trim() : '';
     // 淨係留返檔名安全字符,防止 manifest 手民之誤打入奇怪字元累到 HTTP header
@@ -268,7 +299,7 @@ app.get('/apple-app-site-association', sendAASA);
 
 // Super simple APK download at root level
 app.get('/app.apk', (req, res) => {
-  const filePath = path.join(__dirname, 'public', 'app.apk');
+  const filePath = path.join(storageRoot, 'public', 'app.apk');
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
   res.setHeader('Content-Disposition', `attachment; filename="${buildApkFilename()}"`);
   // 換 APK 後 Cloudflare 之前 cache 住舊版 4 個鐘,用戶落到舊版又觸發返
@@ -285,7 +316,7 @@ app.get('/app.apk', (req, res) => {
 
 // APK download with attachment header (must be before static middleware)
 app.get('/downloads/app.apk', (req, res) => {
-  const filePath = path.join(__dirname, 'public', 'app.apk');
+  const filePath = path.join(storageRoot, 'public', 'app.apk');
   res.setHeader('Content-Disposition', `attachment; filename="${buildApkFilename()}"`);
   res.setHeader('Content-Type', 'application/vnd.android.package-archive');
   res.setHeader('Cache-Control', 'no-store');
@@ -344,7 +375,7 @@ function computeEffectiveHlsEnabled(manifest, deviceId) {
 // 404,唔准 crash——呢個 endpoint 純粹俾 App 靜默檢查,前端任何失敗都當冇更新。
 app.get('/api/app-version', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const filePath = path.join(__dirname, 'public', 'app-version.json');
+  const filePath = path.join(storageRoot, 'public', 'app-version.json');
   fs.readFile(filePath, 'utf8', (err, raw) => {
     if (err) {
       console.error('app-version.json 讀取失敗:', err.message);
@@ -360,6 +391,8 @@ app.get('/api/app-version', (req, res) => {
     // HLS-EXEC-D123-GATE-20260901 P3 —— 淨係覆寫 `hlsEnabled`,其餘欄位一律
     // 原封(Android update check 靠佢)。
     const effective = { ...manifest, hlsEnabled: computeEffectiveHlsEnabled(manifest, req.query.d) };
+    const observeTicket = observeGrant.issue(req.headers);
+    if (observeTicket) res.setHeader('X-Odely-Observe-Ticket', observeTicket);
     res.json(effective);
   });
 });
@@ -777,7 +810,8 @@ app.listen(PORT, async () => {
     };
 
     // §1b:全 curated 庫(hymns view 已經淨係 curated + 唔死)。
-    const candidates = pick('SELECT id, youtube_id FROM hymns ORDER BY id');
+    const candidates = process.env.ODELY_SKIP_BOOT_PRECACHE === '1' ? []
+      : pick('SELECT id, youtube_id FROM hymns ORDER BY id');
     db.close();
 
     // dedupe by youtube_id (the DB has duplicate youtube_ids under different ids)
@@ -848,43 +882,79 @@ function startKeepWarm() {
     return;
   }
   const MAX_PER_DAY = Number(process.env.KEEPWARM_MAX_PER_DAY || 800);
+  const IDLE_MAX_PER_DAY = Number(process.env.KEEPWARM_IDLE_MAX_PER_DAY || 220);
+  const IDLE_MIN_INTERVAL_MS = Number(process.env.KEEPWARM_IDLE_INTERVAL_MS || 3 * 60 * 1000);
+  const RETRY_BACKOFF_MS = 20 * 60 * 1000;
   const EXPIRING_WINDOW_MS = 30 * 60 * 1000; // 30 分鐘內就過期先續
+  const keepWarmRetryAfter = new Map(); // youtubeId -> timestamp
   let day = new Date().toDateString();
   let usedToday = 0;
-  console.log(`🌡️  URL keep-warm 啟動:07:00-23:59,每分鐘最多續 1 首,每日上限 ${MAX_PER_DAY}`);
+  let lastIdleRunAt = 0;
+  console.log(`🌡️  URL keep-warm 啟動:07:00-23:59,活躍每分鐘 1 首(上限 ${MAX_PER_DAY}),閒置每 3 分鐘只續核心熱歌(上限 ${IDLE_MAX_PER_DAY})`);
 
   const timer = setInterval(async () => {
     try {
       const today = new Date().toDateString();
-      if (today !== day) { day = today; usedToday = 0; } // 過咗零點重置每日計數
+      if (today !== day) { day = today; usedToday = 0; keepWarmRetryAfter.clear(); } // 過咗零點重置每日計數
       const hr = new Date().getHours();
       if (hr < 7) return;                 // 00:00-06:59 唔行,個窗口留返俾夜晚 grow job
-      if (usedToday >= MAX_PER_DAY) return; // 熔斷
+      if (isRateLimitCooldownActive()) return; // YouTube 冷卻期間完全停手,唔打 YouTube、唔刪快取
 
       // 🩹 止血:有任何歌播緊就唔好行 —— 唔好 spawn yt-dlp 同串流爭頻寬/CPU
       // (呢個係「播下停下」regression 嘅其中一個成因)。用戶唔聽緊先續熱。
-      if (anyStreaming()) return;
+      if (anyStreaming() || isRealPlayerActive() || isForegroundResolving()) return;
+
+      const now = Date.now();
+      const userActive = isUserRecentlyActive(now);
+      const effectiveCap = userActive ? MAX_PER_DAY : IDLE_MAX_PER_DAY;
+      if (usedToday >= effectiveCap) return; // 熔斷
+      if (!userActive && (now - lastIdleRunAt) < IDLE_MIN_INTERVAL_MS) return;
+
+      // 確保 3 首健康探測哨兵歌唔會因為曾經過期而長期缺席快取(令 Layer A 無故撞冷)
+      let pick = null;
+      for (const sentinelId of SENTINEL_YOUTUBE_IDS) {
+        if (cache.has(sentinelId) || isStreaming(sentinelId)) continue;
+        const retryAt = keepWarmRetryAfter.get(sentinelId) || 0;
+        const failedUntil = failCache.get(sentinelId) || 0;
+        if (now < retryAt || now < failedUntil) continue;
+        pick = { id: sentinelId, expiresAt: 0, missingSentinel: true };
+        break;
+      }
 
       // 揾「30 分鐘內就過期(或者已過期)」入面最快到期、而且**冇播緊**嗰一個,
-      // 一次只續一首。唔續正播緊嗰首 → 唔會中途換佢個 URL / format。
-      const now = Date.now();
-      let pick = null;
-      for (const [id, v] of cache) {
-        if (isStreaming(id)) continue;
-        if (v.expiresAt - now < EXPIRING_WINDOW_MS) {
-          if (!pick || v.expiresAt < pick.expiresAt) pick = { id, expiresAt: v.expiresAt };
+      // 閒置時只續核心熱池(pinned + 近期暖歌 + 哨兵),避免無人聽歌時全庫輪番打爆共享 VPN IP。
+      if (!pick) {
+        for (const [id, v] of cache) {
+          if (isStreaming(id)) continue;
+          if (!userActive && !coreKeepWarmIds.has(id)) continue;
+          const retryAt = keepWarmRetryAfter.get(id) || 0;
+          if (now < retryAt) continue;
+          if (v.expiresAt - now < EXPIRING_WINDOW_MS) {
+            const isCore = coreKeepWarmIds.has(id);
+            const pickIsCore = pick ? coreKeepWarmIds.has(pick.id) : false;
+            if (!pick || (isCore && !pickIsCore) || (isCore === pickIsCore && v.expiresAt < pick.expiresAt)) {
+              pick = { id, expiresAt: v.expiresAt, missingSentinel: false };
+            }
+          }
         }
       }
       if (!pick) return;
 
       usedToday++;
+      if (!userActive) lastIdleRunAt = now;
       try {
-        const url = await refreshAudioUrl(pick.id);
-        await preVerifyUrl(pick.id, url); // §4:順手 1-byte 預驗 + 暖 CDN
-      } catch (_) {
-        // 續唔到(多數係死鏈)→ 唔好留住個過期 entry,否則次次 tick 都揀返佢、
-        // 燒晒每日額度喺一條死鏈度。
-        cache.delete(pick.id);
+        const url = pick.missingSentinel ? await resolveAudioUrl(pick.id) : await refreshAudioUrl(pick.id);
+        keepWarmRetryAfter.delete(pick.id);
+        await preVerifyUrl(pick.id, url); // §4:順手 1-byte 預驗(含 mn= 主幹備用切換)+ 暖 CDN
+      } catch (err) {
+        // 臨時 bot-check / rate-limit 或 entry 尚未真正過期時,**絕對唔刪有效快取**!
+        // 改用 20 分鐘退避防止下個 tick 再揀同一首燒額度;只有真係已過期且非風控錯誤先清走。
+        keepWarmRetryAfter.set(pick.id, Date.now() + RETRY_BACKOFF_MS);
+        const isRl = !!(err?.rateLimitedSkip || err?.rateLimitedHit || isRateLimitError(err?.message));
+        const cur = cache.get(pick.id);
+        if (!isRl && cur && cur.expiresAt <= Date.now()) {
+          cache.delete(pick.id);
+        }
       }
     } catch (e) {
       console.warn('keep-warm tick error:', e?.message);
@@ -923,10 +993,11 @@ function startKeepWarm() {
 const CACHE_SIZE_CEILING = 1800;
 
 function warmColdBacklog() {
-  const MAX_PER_DAY = Number(process.env.KEEPWARM_BACKLOG_MAX_PER_DAY || 150);
+  const MAX_PER_DAY = Number(process.env.KEEPWARM_BACKLOG_MAX_PER_DAY || 80);
+  const INTERVAL_MS = Number(process.env.KEEPWARM_BACKLOG_INTERVAL_MS || 180 * 1000);
   let day = new Date().toDateString();
   let usedToday = 0;
-  console.log(`🧯 keep-warm 追落後啟動:07:00-23:59,每 90 秒最多暖 1 首從未 resolve 過嘅歌,每日上限 ${MAX_PER_DAY},總量封頂 ${CACHE_SIZE_CEILING}`);
+  console.log(`🧯 keep-warm 追落後啟動:07:00-23:59(僅限近期有用戶活躍時運行),每 ${Math.round(INTERVAL_MS / 1000)} 秒最多暖 1 首,每日上限 ${MAX_PER_DAY},總量封頂 ${CACHE_SIZE_CEILING}`);
 
   const timer = setInterval(async () => {
     try {
@@ -936,11 +1007,13 @@ function warmColdBacklog() {
       // ⚠️ 2026-08-23 THIRD-PASS-REVIEW §5 Batch D-2:每個 tick 因為咩理由收工,
       // 而家有數。P2-5 講「CACHE_SIZE_CEILING=1800 落後庫存 6,053」——但係咪真係
       // 喺度攔住,以前完全睇唔到(呢啲 return 一句 log 都冇)。`ceiling` 一路升
-      // 就係實錘。純計數器,唔改任何一句判斷同 return。
+      // 就係實錘。
       if (hr < 7) { recordKeepWarmTick('offHours'); return; }
       if (usedToday >= MAX_PER_DAY) { recordKeepWarmTick('dailyCap'); return; }
       if (cache.size >= CACHE_SIZE_CEILING) { recordKeepWarmTick('ceiling'); return; } // 已經追到安全上限,唔再攤薄
-      if (anyStreaming()) { recordKeepWarmTick('streaming'); return; } // 同上:用戶聽緊就唔好爭頻寬
+      if (isRateLimitCooldownActive()) { recordKeepWarmTick('offHours'); return; }
+      if (!isUserRecentlyActive()) { recordKeepWarmTick('offHours'); return; } // 無人用 App 時暫停追冷庫,避免白打共享 VPN IP
+      if (anyStreaming() || isRealPlayerActive() || isForegroundResolving()) { recordKeepWarmTick('streaming'); return; } // 同上:用戶聽緊就唔好爭頻寬
 
       const now = Date.now();
       let target = null;
@@ -971,7 +1044,7 @@ function warmColdBacklog() {
     } catch (e) {
       console.warn('keep-warm 追落後 tick error:', e?.message);
     }
-  }, 90 * 1000);
+  }, INTERVAL_MS);
   if (timer.unref) timer.unref();
 }
 
@@ -995,10 +1068,14 @@ function msUntilNextDailyTime(now, hour, minute) {
 
 const DAILY_WARM_HOUR = 6;
 const DAILY_WARM_MINUTE = 30;
-const DAILY_WARM_CAP = 40;
-const DAILY_WARM_SLEEP_MS = 2000; // 溫柔對 shared home IP;resolveAudioUrl 現有 429 全局冷卻照罩
+const DAILY_WARM_CAP = 30;
+const DAILY_WARM_SLEEP_MS = 4000; // 溫柔對共享 VPN IP;撞到 rate-limit 即停
 
 async function runDailyWarmJob() {
+  if (isRateLimitCooldownActive()) {
+    console.log('☀️  daily warm cron:YouTube rate-limit 冷卻中,跳過');
+    return;
+  }
   const ids = getWarmCandidates(DAILY_WARM_CAP);
   if (!ids.length) {
     console.log('☀️  daily warm cron:今日冇候選(warmLog 空),跳過');
@@ -1007,10 +1084,14 @@ async function runDailyWarmJob() {
   console.log(`☀️  daily warm cron 開始:${ids.length} 個候選`);
   let success = 0;
   for (const rawId of ids) {
+    if (isRateLimitCooldownActive()) {
+      console.warn('☀️  daily warm cron:偵測到 rate-limit 冷卻,提前收工保護出口 IP');
+      break;
+    }
     try {
       // 有人咁早聽緊就唔爭 —— 逐個 check(唔係 loop 前 check 一次),中途
       // 開始播都即刻讓。
-      if (!anyStreaming()) {
+      if (!anyStreaming() && !isRealPlayerActive() && !isForegroundResolving()) {
         const id = Number(rawId);
         if (Number.isInteger(id) && id > 0) {
           const db = await getDb();
@@ -1026,7 +1107,12 @@ async function runDailyWarmJob() {
           }
         }
       }
-    } catch (_) { /* resolveAudioUrl 本身已經寫咗 failCache(死鏈),呢度冇嘢再做 */ }
+    } catch (err) {
+      if (err?.rateLimitedHit || err?.rateLimitedSkip || isRateLimitError(err?.message)) {
+        console.warn('☀️  daily warm cron:撞到 YouTube bot-check,即刻中止剩餘候選');
+        break;
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, DAILY_WARM_SLEEP_MS));
   }
   console.log(`☀️  daily warm cron 完成:${success}/${ids.length} 成功`);
@@ -1039,15 +1125,25 @@ async function runDailyWarmJob() {
 // id)→ 查 DB 攞 youtube_id → `setPinnedIds()`。純觀測+補位,唔改 resolve
 // 策略/揀歌邏輯——淨係話俾 bufferCache「呢幾個 id 唔准踢」。
 const PIN_N = Number(process.env.BUFFER_CACHE_PIN_N) >= 0 ? Number(process.env.BUFFER_CACHE_PIN_N) : 12;
+const CORE_KEEPWARM_HYMN_N = 40;
 const PIN_REFRESH_MS = 30 * 60 * 1000;
 
 async function refreshPinnedIdsFromHotIds() {
   try {
-    const hotHymnIds = getHotIds(PIN_N);
-    if (!hotHymnIds.length) { setPinnedIds([]); return; }
+    const hotHymnIds = getHotIds(Math.max(PIN_N, CORE_KEEPWARM_HYMN_N));
+    const warmHymnIds = getWarmCandidates(25);
+    const mergedHymnIds = [...new Set([...hotHymnIds, ...warmHymnIds])];
+    const nextCore = new Set(SENTINEL_YOUTUBE_IDS);
+    if (!mergedHymnIds.length) {
+      setPinnedIds([]);
+      coreKeepWarmIds.clear();
+      for (const s of SENTINEL_YOUTUBE_IDS) coreKeepWarmIds.add(s);
+      return;
+    }
     const db = await getDb();
-    const youtubeIds = [];
-    for (const raw of hotHymnIds) {
+    const pinnedYoutubeIds = [];
+    const pinSet = new Set(hotHymnIds.slice(0, PIN_N).map((x) => Number(x)));
+    for (const raw of mergedHymnIds) {
       const id = Number(raw);
       if (!Number.isInteger(id) || id <= 0) continue;
       const stmt = db.prepare('SELECT youtube_id FROM hymns WHERE id = ?');
@@ -1055,10 +1151,15 @@ async function refreshPinnedIdsFromHotIds() {
       const found = stmt.step();
       const row = found ? stmt.getAsObject() : null;
       stmt.free();
-      if (row?.youtube_id) youtubeIds.push(row.youtube_id);
+      if (row?.youtube_id) {
+        nextCore.add(row.youtube_id);
+        if (pinSet.has(id)) pinnedYoutubeIds.push(row.youtube_id);
+      }
     }
-    setPinnedIds(youtubeIds);
-    console.log(`[pin] ${new Date().toISOString()} 熱池刷新:${youtubeIds.length}/${hotHymnIds.length} 個 id 對到 youtube_id`);
+    coreKeepWarmIds.clear();
+    for (const yid of nextCore) coreKeepWarmIds.add(yid);
+    setPinnedIds(pinnedYoutubeIds);
+    console.log(`[pin] ${new Date().toISOString()} 熱池刷新:${pinnedYoutubeIds.length} 個 pin / ${coreKeepWarmIds.size} 個核心保溫 id`);
   } catch (e) {
     console.warn('[pin] 熱池刷新失敗:', e?.message);
   }

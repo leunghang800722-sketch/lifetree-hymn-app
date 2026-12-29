@@ -45,7 +45,7 @@ if [[ -z "$pid" || "$pid" == "none" || "$health" != "200" ]]; then
   else
     echo "VERDICT: escalate"; echo "REASON: rules: $reason → restart-backend 失敗/被拒(gate 或配額)"; echo "ACTIONS: restart-backend(failed)"
   fi
-elif [[ "$hb" == "0" ]] && (( botn >= 3 && brf >= 1 && brf >= b403 )); then
+elif [[ "$hb" == "0" ]] && (( (botn >= 3 || botB >= 2) && brf >= 1 && brf >= b403 )); then
   # R1(STREAM-PHONE-NOTIFY 20261015):出口 IP 被 bot-check——唔 swap、唔 restart,直接升級,講明要人手換 VPN server
   echo "VERDICT: escalate"; echo "REASON: rules: 出口 IP 被 YouTube bot-check(backend log + healthcheck Layer B stderr 近期共 $botn 條證據,Layer B resolve-fail=$brf 403=$b403);換 yt-dlp 無用,要人手換 VPN server(Eric 自己做)"; echo "ACTIONS: none"
 elif [[ "$hb" != "0" && "$hb" != "1" ]] && [[ "$rt" -ge 3 && "$rf" -eq "$rt" ]] && newer "$idle" "$act"; then

@@ -5,8 +5,8 @@ import { Router } from 'express';
 import { execFile as execFileCb } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
+import { storageRoot } from '../lib/storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import requireAuth from '../lib/requireAuth.js';
 import requireAdmin from '../lib/requireAdmin.js';
 import { openDb, query, formatDuration, isInSongDurationBand, isCompilation, isNonWorship, SONG_DURATION_MIN } from '../lib/hymnDb.js';
@@ -19,8 +19,7 @@ import { makeLimiter } from '../lib/rateLimit.js';
 
 const execFile = promisify(execFileCb);
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const AUDIT_LOG_PATH = path.join(__dirname, '..', 'logs', 'admin-audit.log');
+const AUDIT_LOG_PATH = path.join(storageRoot, 'logs', 'admin-audit.log');
 
 // audit log(§3.5)—— 逐個寫操作一行 JSON。寫入失敗淨係 console.error,唔 fail
 // 個 request(得 Eric 一個 admin,audit 係追溯用,可用性行先)。

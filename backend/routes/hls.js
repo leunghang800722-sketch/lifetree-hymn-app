@@ -13,12 +13,13 @@
 
 import { Router } from 'express';
 import fs from 'fs';
+import { storageRoot } from '../lib/storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import { resolveAudioUrl, bustCache } from '../lib/resolveAudio.js';
+import { resolveAudioUrl, bustCache, getResolveMeta, registerForegroundActivity, buildMnFailoverCandidates, promoteWorkingUrl, seedInitBufferFromHls } from '../lib/resolveAudio.js';
 import { parsePlaylistStructure, buildM3U8 } from '../lib/hlsPlaylist.js';
 import { recordUpstream403, recordHlsPlaylist } from '../lib/opsMetrics.js';
 import { extractItagClen } from '../lib/urlItagClen.js';
+import { traceUpstreamMedia } from '../lib/mediaRefusal.js';
 
 // 逐級加大嘅 head fetch 大細——大部份 YouTube DASH 音訊 ftyp+moov+sidx 頭都
 // 喺 4KB 之內(實測 id=4423:723+248=971 bytes),但唔准假設呢個上限一定夠
@@ -69,8 +70,7 @@ const VERIFY_ON_HIT = process.env.HLS_PLAYLIST_VERIFY !== '0';
 // 檔淨係俾 backend server process 寫,scripts/harness 一律唔准直接寫呢個
 // production 路徑——`HLS_PLAYLIST_CACHE_FILE` env 俾 harness 指去隔離
 // scratch 檔案,production(冇設呢個 env)先寫真身路徑。
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_PLAYLIST_CACHE_FILE = path.join(__dirname, '..', 'cache', 'hls-playlist-cache.json');
+const DEFAULT_PLAYLIST_CACHE_FILE = path.join(storageRoot, 'cache', 'hls-playlist-cache.json');
 const PLAYLIST_CACHE_FILE = process.env.HLS_PLAYLIST_CACHE_FILE || DEFAULT_PLAYLIST_CACHE_FILE;
 const PLAYLIST_CACHE_DIR = path.dirname(PLAYLIST_CACHE_FILE);
 let playlistFlushTimer = null;
@@ -150,12 +150,17 @@ function urlClenMatches(url, cached) {
 // FIRST-TRACK-STEP01-FIX-20260907 §細項——加返 `recordUpstream403`:呢個
 // fallback 本身都係一次真.googlevideo head-fetch,之前完全冇入呢個 403
 // metric 嘅分母/分子,403 風暴期間對呢條路徑係隱形。
-async function verifyClenMatches(url, storedClen) {
+async function verifyClenMatches(url, storedClen, meta = {}) {
   if (storedClen == null) return false; // 冇記錄過 clen(理論上唔會,防禦性)—— 當要重新resolve
   const controller = new AbortController();
   const timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, HEAD_FETCH_TIMEOUT_MS);
   try {
-    const r = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, signal: controller.signal });
+    const r = await traceUpstreamMedia(
+      { source: 'hls-verify', ...meta },
+      fetch,
+      url,
+      { method: 'GET', headers: { Range: 'bytes=0-0' }, signal: controller.signal }
+    );
     clearTimeout(timer);
     recordUpstream403('hls', r.status === 403);
     if (r.status !== 200 && r.status !== 206) { try { await r.body?.cancel?.(); } catch (_) {} return false; }
@@ -200,11 +205,11 @@ async function verifyClenMatches(url, storedClen) {
 // 追唔同粒度嘅「重複」,得不償失。
 const structureInFlight = new Map(); // cacheKey(youtubeId) -> Promise<{ structure, badStatus, retried, finalUrl, cacheStatus }>
 
-async function resolveStructureShared(youtubeId, url) {
+async function resolveStructureShared(youtubeId, url, songId = null) {
   const cacheKey = youtubeId;
   const pending = structureInFlight.get(cacheKey);
   if (pending) return pending;
-  const promise = resolveStructureInner(youtubeId, url).finally(() => {
+  const promise = resolveStructureInner(youtubeId, url, songId).finally(() => {
     structureInFlight.delete(cacheKey);
   });
   structureInFlight.set(cacheKey, promise);
@@ -217,35 +222,73 @@ async function resolveStructureShared(youtubeId, url) {
 // 403/410 嗰條重試路——timeout ≠ 認證過期,換 URL 冇用)。
 // DEEP-AUDIT-W1-EXEC-20260906 §2.2 —— 每次完成一次 head fetch(唔理成敗)
 // 就計一次 `upstream403` 嘅分母,403 先計分子,俾長期追出口 IP 問題。
-const HEAD_FETCH_TIMEOUT_MS = 3000;
-async function fetchHeadBytes(url, nBytes) {
+const HEAD_FETCH_TIMEOUT_MS = Number(process.env.HLS_HEAD_FETCH_TIMEOUT_MS) > 0
+  ? Number(process.env.HLS_HEAD_FETCH_TIMEOUT_MS) : 6500;
+const MN_CANDIDATE_TIMEOUT_MS = Number(process.env.HLS_MN_CANDIDATE_TIMEOUT_MS) > 0
+  ? Number(process.env.HLS_MN_CANDIDATE_TIMEOUT_MS) : 3200;
+
+async function fetchHeadSingleAttempt(candUrl, nBytes, timeoutMs, meta, attemptIdx) {
   const controller = new AbortController();
-  const timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, HEAD_FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs);
   let r;
   try {
-    r = await fetch(url, { method: 'GET', headers: { Range: `bytes=0-${nBytes - 1}` }, signal: controller.signal });
+    r = await traceUpstreamMedia(
+      { source: 'hls-head', ...meta, retry: attemptIdx > 0, retryAttempt: attemptIdx },
+      fetch,
+      candUrl,
+      { method: 'GET', headers: { Range: `bytes=0-${nBytes - 1}` }, signal: controller.signal }
+    );
   } catch (e) {
     clearTimeout(timer);
     const timedOut = !!(e && (e.name === 'AbortError' || String(e.message || '').toLowerCase().includes('abort')));
     recordUpstream403('hls', false);
     return { status: null, buf: null, err: e, timedOut };
   }
-  clearTimeout(timer);
   recordUpstream403('hls', r.status === 403);
   if (r.status !== 200 && r.status !== 206) {
+    clearTimeout(timer);
     try { await r.body?.cancel?.(); } catch (_) {}
-    return { status: r.status, buf: null };
+    return { status: r.status, buf: null, timedOut: false };
   }
-  const ab = await r.arrayBuffer();
-  // FIRST-TRACK-STEP01-EXEC-20260907 §2 N1 —— 順手由 `content-range` 攞返
-  // 呢次 head fetch 睇到嘅檔案總長(clen),存入 playlistCache entry,俾之後
-  // 嘅命中校驗(`verifyClenMatches`)用嚟偵測「同一個 youtube_id 換咗
-  // format/variant」。冇 content-range(理論上唔會,googlevideo range
-  // 請求一定帶)就係 null,唔拋錯。
-  const cr = r.headers.get('content-range');
-  const m = cr && /\/(\d+)$/.exec(cr);
-  const clen = m ? Number(m[1]) : null;
-  return { status: r.status, buf: Buffer.from(ab), clen };
+  try {
+    const ab = await r.arrayBuffer();
+    clearTimeout(timer);
+    const cr = r.headers.get('content-range');
+    const m = cr && /\/(\d+)$/.exec(cr);
+    const clen = m ? Number(m[1]) : null;
+    return { status: r.status, buf: Buffer.from(ab), clen, workingUrl: candUrl, timedOut: false };
+  } catch (e) {
+    clearTimeout(timer);
+    const timedOut = !!(e && (e.name === 'AbortError' || String(e.message || '').toLowerCase().includes('abort')));
+    return { status: null, buf: null, err: e, timedOut };
+  }
+}
+
+async function fetchHeadBytes(url, nBytes, meta = {}) {
+  const candidates = buildMnFailoverCandidates(url);
+  if (candidates.length > 1) {
+    let lastOut = null;
+    for (let i = 0; i < candidates.length; i++) {
+      const out = await fetchHeadSingleAttempt(candidates[i], nBytes, MN_CANDIDATE_TIMEOUT_MS, meta, i);
+      lastOut = out;
+      if (out.buf && (out.status === 200 || out.status === 206)) {
+        return out;
+      }
+    }
+    return lastOut || { status: null, buf: null, err: new Error('mn candidates exhausted'), timedOut: false };
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const out = await fetchHeadSingleAttempt(url, nBytes, HEAD_FETCH_TIMEOUT_MS, meta, attempt);
+    if (out.buf && (out.status === 200 || out.status === 206)) return out;
+    if (out.status != null) return out; // explicit HTTP status (e.g. 403/410)
+    if (!out.timedOut && attempt === 0) {
+      await new Promise((res) => setTimeout(res, 150));
+      continue;
+    }
+    return out;
+  }
+  return { status: null, buf: null, err: new Error('unreachable'), timedOut: false };
 }
 
 // 單一條 URL(單一 generation)嘅 escalating-size loop。
@@ -255,22 +298,27 @@ async function fetchHeadBytes(url, nBytes) {
 //   - timeout(3秒攞唔到)→ { badStatus: 'timeout' }
 //   - 其他任何攞唔到 bytes 嘅原因(其他 status / 網絡錯誤)→ { badStatus: status||'network' }
 //   - 真係讀齊晒 bytes 但解唔到 sidx(唔係 bytes 唔夠嗰種)→ { structure: null, badStatus: null }(真 no-sidx)
-async function resolveStructureOnce(url) {
+async function resolveStructureOnce(url, meta = {}) {
   let lastClen = null;
+  let currentUrl = url;
   for (const nBytes of HEAD_FETCH_SIZES) {
-    const { status, buf, err, timedOut, clen } = await fetchHeadBytes(url, nBytes);
+    const { status, buf, err, timedOut, clen, workingUrl } = await fetchHeadBytes(currentUrl, nBytes, meta);
+    if (workingUrl) currentUrl = workingUrl;
     if (clen != null) lastClen = clen;
-    if (status === 403 || status === 410) return { structure: null, badStatus: status, clen: lastClen };
+    if (status === 403 || status === 410) return { structure: null, badStatus: status, clen: lastClen, workingUrl: currentUrl };
     if (!buf || buf.length === 0) {
       const bad = timedOut ? 'timeout' : (err ? 'network' : (status && status !== 200 && status !== 206 ? status : null));
-      return { structure: null, badStatus: bad, clen: lastClen };
+      return { structure: null, badStatus: bad, clen: lastClen, workingUrl: currentUrl };
     }
     const result = parsePlaylistStructure(buf);
-    if (result.ok) return { structure: result, badStatus: null, clen: lastClen };
-    if (!result.needMoreBytes) return { structure: null, badStatus: null, clen: lastClen }; // 明確「唔係 bytes 唔夠」= 真 no-sidx
-    if (buf.length < nBytes) return { structure: null, badStatus: null, clen: lastClen }; // upstream 送嘅已經細過要求,真係冇更多
+    if (result.ok) {
+      const initBuf = buf.length >= result.initSize ? buf.subarray(0, result.initSize) : null;
+      return { structure: result, badStatus: null, clen: lastClen, workingUrl: currentUrl, initBuf };
+    }
+    if (!result.needMoreBytes) return { structure: null, badStatus: null, clen: lastClen, workingUrl: currentUrl }; // 明確「唔係 bytes 唔夠」= 真 no-sidx
+    if (buf.length < nBytes) return { structure: null, badStatus: null, clen: lastClen, workingUrl: currentUrl }; // upstream 送嘅已經細過要求,真係冇更多
   }
-  return { structure: null, badStatus: null, clen: lastClen }; // 封頂 1MB 都夠唔到 sidx —— 當真 no-sidx
+  return { structure: null, badStatus: null, clen: lastClen, workingUrl: currentUrl }; // 封頂 1MB 都夠唔到 sidx —— 當真 no-sidx
 }
 
 // 回傳 { structure, badStatus, retried, finalUrl, cacheStatus }——badStatus
@@ -281,9 +329,10 @@ async function resolveStructureOnce(url) {
 // HLS-PREFLIGHT-EXEC-20260907 §6 修訂 A 點 2 —— 改名做 `*Inner`,對外(route
 // handler + 舊 export 名)一律經 `resolveStructureShared()` 入嚟做
 // in-flight de-dup。
-async function resolveStructureInner(youtubeId, url) {
+async function resolveStructureInner(youtubeId, url, songId = null) {
   const cached = playlistCache.get(youtubeId);
   const hasFreshCached = !!(cached && cached.expiresAt > Date.now());
+  const meta = { songId, youtubeId, ytdlp: getResolveMeta(youtubeId) };
 
   if (hasFreshCached) {
     // FIRST-TRACK-STEP01-FIX-20260907 #2:命中要唔要校驗由 `HLS_PLAYLIST_
@@ -294,7 +343,7 @@ async function resolveStructureInner(youtubeId, url) {
     let verified = true;
     if (VERIFY_ON_HIT) {
       const offlineResult = urlClenMatches(url, cached);
-      verified = offlineResult != null ? offlineResult : await verifyClenMatches(url, cached.clen);
+      verified = offlineResult != null ? offlineResult : await verifyClenMatches(url, cached.clen, meta);
     }
     if (verified) {
       touchPlaylistCache(youtubeId, cached); // LRU:命中就搬去最新
@@ -316,31 +365,23 @@ async function resolveStructureInner(youtubeId, url) {
     recordHlsPlaylist('miss');
   }
 
-  const { structure, badStatus, clen } = await resolveStructureOnce(url);
+  const { structure, badStatus, clen, workingUrl, initBuf } = await resolveStructureOnce(url, meta);
+  const effectiveUrl = workingUrl || url;
   const cacheStatus = hasFreshCached ? 'verifyfail' : 'miss';
 
-  // HLS-PREFLIGHT-FIX-20260907 #1/#4(Opus 驗收)—— 之前呢度撞 403/410 會
-  // backoff 800ms → bustCache → 重新 yt-dlp resolve → 再試一次 head-fetch。
-  // Opus 用隔離 backend 副本 + mock 403 + **真 resolveAudioUrl(真
-  // yt-dlp)**量過:呢條「重試」路徑喺生產條件下同「唔重試」幾乎一樣慢
-  // (主要成本係 fresh yt-dlp re-resolve 嘅 3–5s,唔係 800ms backoff 嗰
-  // 一截),即係對 403 情境嚟講「等 backend 重試」接近 no-op,而且真機
-  // 實測試過一次撞到 ms=12428 先回 404,冇達到 §2.1 個「≤8s(冷)」目標。
-  // 而家改做:403/410 一見到即刻 bustCache(令下次 resolve 攞新 URL)+
-  // 即刻回 404,唔喺呢個 request 入面再等/再重新 resolve——真正嘅重試
-  // 留俾兩條已經存在嘅路:(a) client 側 hlsPreflight 熱換去 progressive
-  // (App.js §1.2/§1.3),(b) progressive 本身喺 routes/stream.js 嘅 403
-  // 重試邏輯(呢度一個字冇改,佢先係 progressive 後備嘅依靠)。目標:
-  // 403→404 由 ~14s(甚至 ms=12428)→ ≤1s。
   if (!structure && (badStatus === 403 || badStatus === 410)) {
     try { bustCache(youtubeId); } catch (_) {}
-    return { structure: null, badStatus, retried: false, finalUrl: url, cacheStatus };
+    return { structure: null, badStatus, retried: false, finalUrl: effectiveUrl, cacheStatus };
   }
 
   if (structure) {
+    promoteWorkingUrl(youtubeId, effectiveUrl);
+    if (initBuf && clen) {
+      seedInitBufferFromHls(youtubeId, effectiveUrl, initBuf, clen);
+    }
     // FIRST-TRACK-STEP01-FIX-20260907 #2 —— entry 同時存 `itag`(由呢次
     // resolve 到嘅 url 攞),俾下次命中做 `urlClenMatches()` 順手校 itag。
-    const { itag: resolvedItag } = extractItagClen(url);
+    const { itag: resolvedItag } = extractItagClen(effectiveUrl);
     touchPlaylistCache(youtubeId, {
       structure,
       clen,
@@ -352,7 +393,7 @@ async function resolveStructureInner(youtubeId, url) {
     evictPlaylistCacheOverflow();
     schedulePlaylistFlush();
   }
-  return { structure, badStatus, retried: false, finalUrl: url, cacheStatus };
+  return { structure, badStatus, retried: false, finalUrl: effectiveUrl, cacheStatus };
 }
 
 export default function hlsRoutes(getDb) {
@@ -367,6 +408,9 @@ export default function hlsRoutes(getDb) {
     if (!Number.isInteger(id) || id <= 0) {
       return res.status(400).json({ error: 'bad id' });
     }
+    // Preempt any in-flight background warmBuffer/preverify immediately so
+    // HLS head-fetch + initial segments get 100% of the ~131 KB/s VPN pipe.
+    registerForegroundActivity(20000, { isStartup: true });
 
     const db = await getDb();
     const stmt = db.prepare('SELECT youtube_id FROM hymns WHERE id = ?');
@@ -384,7 +428,7 @@ export default function hlsRoutes(getDb) {
       // 第二輪 #1:傳 `playbackRetry: true`(同 routes/stream.js 真人播放一致)——HLS 起播係真人等緊出聲,
       // 只受 base 30s 冷卻管、唔受指數長冷卻(≤30min)擋,失敗亦只入短視野 failCache(60s),
       // 避免 HLS 預檢降級去 progressive 時同一首歌撞 `Known-bad`。
-      url = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true });
+      url = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true, foreground: true });
     } catch (e) {
       console.warn(`[hls] resolve failed: id=${id} yt=${hymn.youtube_id} err=${e?.message || e} ms=${Date.now() - reqStart0}`);
       return res.status(404).json({ error: 'resolve failed' });
@@ -392,10 +436,28 @@ export default function hlsRoutes(getDb) {
 
     let structure, badStatus, retried, cacheStatus;
     try {
-      ({ structure, badStatus, retried, cacheStatus } = await resolveStructureShared(hymn.youtube_id, url));
+      ({ structure, badStatus, retried, cacheStatus } = await resolveStructureShared(hymn.youtube_id, url, id));
     } catch (e) {
       console.warn(`[hls] structure parse threw: id=${id} yt=${hymn.youtube_id} err=${e?.message || e}`);
       structure = null; badStatus = null; retried = false; cacheStatus = null;
+    }
+
+    // With the warm ytdlp-pool (~1.7s resolve), if the initial cached/fresh URL
+    // hit an upstream 403/410 and we still have >=4.5s inside the client's 9s
+    // preflight window, do 1 fast pool re-resolve + head-fetch so HLS succeeds
+    // instead of downgrading to progressive MP4 (which stalls on slow VPN links).
+    if (!structure && (badStatus === 403 || badStatus === 410) && (Date.now() - reqStart0) < 4500) {
+      try {
+        bustCache(hymn.youtube_id);
+        url = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true, foreground: true });
+        const retryRes = await resolveStructureShared(hymn.youtube_id, url, id);
+        structure = retryRes.structure;
+        badStatus = retryRes.badStatus;
+        cacheStatus = retryRes.cacheStatus;
+        retried = true;
+      } catch (e) {
+        console.warn(`[hls] 403 fast-retry failed: id=${id} yt=${hymn.youtube_id} err=${e?.message || e}`);
+      }
     }
 
     if (!structure) {

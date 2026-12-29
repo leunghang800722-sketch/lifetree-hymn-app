@@ -2,9 +2,11 @@
 // so a future non-YouTube source (e.g. user uploads) can slot in later
 // without the app changing its playback URL scheme.
 
+import { mediaTrace } from '../lib/mediaRefusal.js';
+import { playbackAttempt, invalidateGeneration, resolutionGeneration } from '../lib/playbackAttempt.js';
 import { Router } from 'express';
-import { Readable } from 'stream';
-import { resolveAudioUrl, bustCache, preVerifyUrl, markStreaming, unmarkStreaming, cache, warmBuffer, getBufferedChunk, evictBufferedChunk, anyStreaming, adoptStreamedHead, WARM_CAP_BYTES, parseDurationSec } from '../lib/resolveAudio.js';
+import { Readable, Transform } from 'stream';
+import { resolveAudioUrl, bustCache, preVerifyUrl, markStreaming, unmarkStreaming, cache, warmBuffer, getBufferedChunk, evictBufferedChunk, anyStreaming, isForegroundResolving, registerForegroundActivity, isForegroundMediaActive, isStartupGateActive, buildMnFailoverCandidates, promoteWorkingUrl, adoptStreamedHead, WARM_CAP_BYTES, parseDurationSec, getResolveMeta } from '../lib/resolveAudio.js';
 import { zeroFragmentedMp4Durations } from '../lib/fixFragmentedMp4Duration.js';
 import { recordWarmIds } from '../lib/warmLog.js';
 import { recordStreamRequest, recordBufferCacheHit, recordUpstream403 } from '../lib/opsMetrics.js';
@@ -134,6 +136,93 @@ const WARM_TOTAL_CAP = Number(process.env.WARM_TOTAL_CAP) > 0 ? Number(process.e
 // 覆查過(對應紅線 §4-7 逐條 mutation 路徑要求)。
 const w4RescueInFlight = new Set(); // youtubeId 現正排緊/跑緊背景 rescue warm
 
+// Foreground playback vs iOS background local-file prefetch (`Odely/* CFNetwork/*`
+// with no Range header). Without pacing, a 4-8MB background prefetch saturates the
+// ~0.65MB/s Cloudflare Tunnel uplink (especially `res.write(5MB)` on buffered hits),
+// starving live HLS 162KB segments into 17-25s stalls.
+const REAL_PLAYER_WINDOW_MS = 18000;
+const STARTUP_SPRINT_WINDOW_MS = 12000;
+const BG_PACE_SLICE_BYTES = 4096;  // 4KB slices so VPN (~106 KB/s) never bufferbloats
+const BG_PACE_DELAY_MS = 350;      // ~11.7 KB/s during steady playback (~11% of 106 KB/s link)
+const BG_SPRINT_DELAY_MS = 1000;   // ~4 KB/s during first 12s of a new track startup
+let activeRealPlayers = 0;
+let lastRealPlayerAt = 0;
+let lastRealStartAt = 0;
+
+export function isRealPlayerActive() {
+  return activeRealPlayers > 0 || (lastRealPlayerAt > 0 && Date.now() - lastRealPlayerAt < REAL_PLAYER_WINDOW_MS);
+}
+
+export function isStartupSprintActive() {
+  return isStartupGateActive() || (lastRealStartAt > 0 && Date.now() - lastRealStartAt < STARTUP_SPRINT_WINDOW_MS);
+}
+
+const WARM_INITIAL_SETTLE_MS = Number(process.env.WARM_INITIAL_SETTLE_MS) >= 0
+  ? Number(process.env.WARM_INITIAL_SETTLE_MS) : 5000;
+const BG_PREFETCH_MAX_BYTES = 15 * 1024 * 1024; // 15MB cap so 136MB instrumentals never saturate VPN
+
+function currentBgDelayMs(defaultDelayMs) {
+  if (isStartupSprintActive()) {
+    return Math.max(defaultDelayMs, BG_SPRINT_DELAY_MS);
+  }
+  return defaultDelayMs;
+}
+
+export function createBgPacingTransform(checkActive = isRealPlayerActive, sliceBytes = BG_PACE_SLICE_BYTES, delayMs = BG_PACE_DELAY_MS) {
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      if (!checkActive()) {
+        this.push(chunk);
+        cb();
+        return;
+      }
+      let offset = 0;
+      const pump = () => {
+        if (this.destroyed) return;
+        if (!checkActive()) {
+          this.push(chunk.subarray(offset));
+          cb();
+          return;
+        }
+        const end = Math.min(offset + sliceBytes, chunk.length);
+        this.push(chunk.subarray(offset, end));
+        offset = end;
+        if (offset >= chunk.length) {
+          cb();
+        } else {
+          const t = setTimeout(pump, currentBgDelayMs(delayMs));
+          if (t.unref) t.unref();
+        }
+      };
+      pump();
+    },
+  });
+}
+
+function sendBufferWithBgPacing(chunk, res, finishLog) {
+  let offset = 0;
+  const pump = () => {
+    if (res.destroyed || res.writableEnded) return;
+    if (!isRealPlayerActive()) {
+      res.write(chunk.subarray(offset));
+      finishLog(res.statusCode);
+      res.end();
+      return;
+    }
+    const end = Math.min(offset + BG_PACE_SLICE_BYTES, chunk.length);
+    res.write(chunk.subarray(offset, end));
+    offset = end;
+    if (offset >= chunk.length) {
+      finishLog(res.statusCode);
+      res.end();
+    } else {
+      const t = setTimeout(pump, currentBgDelayMs(BG_PACE_DELAY_MS));
+      if (t.unref) t.unref();
+    }
+  };
+  pump();
+}
+
 export default function streamRoutes(getDb) {
   const router = Router();
 
@@ -180,6 +269,7 @@ export default function streamRoutes(getDb) {
       // 本來就逐個 id 打緊,加一欄零額外 query),parse 做秒傳落 warmBuffer(),
       // 等佢可以對長檔行細 head cap。parse 唔到就傳 null = 「唔知」,warmBuffer
       // 收到 null 會照行返 12MB 舊路。
+      const clientIdSet = new Set(clientIds.map((x) => Number(x)));
       const warmTargets = [];
       for (const raw of ids) {
         const id = Number(raw);
@@ -188,21 +278,31 @@ export default function streamRoutes(getDb) {
         stmt.bind([id]);
         if (stmt.step()) {
           const r = stmt.getAsObject();
-          if (r.youtube_id) warmTargets.push({ yt: r.youtube_id, durationSec: parseDurationSec(r.duration) });
+          if (r.youtube_id) warmTargets.push({ yt: r.youtube_id, durationSec: parseDurationSec(r.duration), isClientTarget: clientIdSet.has(id) });
         }
         stmt.free();
       }
-      for (const { yt, durationSec } of warmTargets) {
+      // Give newly-opened App sessions a 5s settle window so tapping Play right
+      // after Home loads never competes with speculative background warm fetches.
+      if (WARM_INITIAL_SETTLE_MS > 0) {
+        await new Promise((r) => setTimeout(r, WARM_INITIAL_SETTLE_MS));
+      }
+      for (const { yt, durationSec, isClientTarget } of warmTargets) {
+        let waited = 0;
+        while ((isForegroundResolving() || isStartupSprintActive()) && waited < 15000) {
+          await new Promise((r) => setTimeout(r, 1000));
+          waited += 1000;
+        }
+        if (isForegroundResolving()) break;
+        const playerBusy = anyStreaming() || isRealPlayerActive() || isForegroundMediaActive();
+        // While user is actively listening, skip hot-filler songs and buffer downloads,
+        // only pre-resolving the user's own upcoming queue tracks (`isClientTarget`).
+        if (playerBusy && !isClientTarget) continue;
         try {
           const url = await resolveAudioUrl(yt);
+          if (anyStreaming() || isRealPlayerActive() || isForegroundMediaActive()) continue;
           const verifiedUrl = await preVerifyUrl(yt, url);
-          // BATCH5 §7.3-B:有人聽緊:resolve+preVerify(平)已經做完落 cache,
-          // 貴嘅 warmBuffer 讓路,唔同正播嗰條 stream 爭 VPN 頻寬。每個
-          // iteration 即場 check,唔係入 loop 前check一次——中途開始播都讓。
-          // BATCH7 B7-9:isStreaming(yt) 被 anyStreaming() 完全包含(yt 播緊
-          // 即係 streaming map size>=1),舊寫法係死 code(SECOND-PASS-REVIEW-
-          // 20260820.md b3)。
-          if (anyStreaming()) continue;
+          if (anyStreaming() || isRealPlayerActive() || isForegroundMediaActive()) continue;
           await warmBuffer(yt, verifiedUrl, durationSec);
         } catch (_) {}
       }
@@ -212,6 +312,23 @@ export default function streamRoutes(getDb) {
   router.get('/:hymnId', async (req, res) => {
     // BG-PLAYBACK-STOPS-PLAN Fix D:純 observability,零行為改動。
     const reqStart = Date.now();
+    const correlation = playbackAttempt(req);
+    const started = performance.now();
+    const trace = mediaTrace(correlation, started);
+    let hymn = null;
+    const mediaFetch = (url, options, source = 'stream') => trace.fetchMedia(
+      fetch,
+      url,
+      options,
+      retried,
+      resolutionGeneration(resolvedEntry),
+      {
+        source,
+        songId: Number.isInteger(id) && id > 0 ? id : null,
+        youtubeId: hymn?.youtube_id || null,
+        ytdlp: hymn?.youtube_id ? getResolveMeta(hymn.youtube_id) : null,
+      }
+    );
     // NATIVE-STALL-ROOTFIX-PLAN-20260830 §6 Phase A:baseline 要喺呢個
     // request 一開始就攞(喺任何 write 之前),先可以喺 finishLog 嗰刻計到
     // 「呢個 request 自己」寫咗幾多 bytes。純讀,零行為改動。
@@ -231,7 +348,10 @@ export default function streamRoutes(getDb) {
     // 「呢條係咪 Phase B native rescue(`?swr=`)打嚟嘅請求」,喺 server side
     // 令 rescue 請求現形,唔使淨係靠 client log。
     const wd = (req.query && req.query.swr !== undefined) ? 1 : 0;
-    const uaShort = sanitizeLogToken(req.headers['user-agent'], 20);
+    const rawUa = req.headers['user-agent'] || '';
+    const isBgPrefetch = !req.headers.range && /^Odely\/.*CFNetwork/i.test(rawUa);
+    const isIosClient = /AppleCoreMedia/i.test(rawUa) || isBgPrefetch;
+    const uaShort = sanitizeLogToken(rawUa, 20);
     const id = Number(req.params.hymnId);
     if (!Number.isInteger(id) || id <= 0) {
       logLine({ id: req.params.hymnId, yt: '-', mode: '-', resolve_ms: 0, ttfb_ms: Date.now() - reqStart, total_ms: Date.now() - reqStart, status: 400, aborted: false, retried: false, range: sanitizeLogToken(req.headers.range), sent: computeSentBytes(sock, bytesWrittenStart), itag: '-', clen: '-', wd, ua: uaShort });
@@ -246,7 +366,7 @@ export default function streamRoutes(getDb) {
     const stmt = db.prepare('SELECT youtube_id, duration FROM hymns WHERE id = ?');
     stmt.bind([id]);
     const found = stmt.step();
-    const hymn = found ? stmt.getAsObject() : null;
+    hymn = found ? stmt.getAsObject() : null;
     stmt.free();
 
     if (!hymn?.youtube_id) {
@@ -302,6 +422,12 @@ export default function streamRoutes(getDb) {
       // 個聲明語句行完之後先會被 call 到(所有 call site 都喺嗰句之後),
       // 所以呢度讀 `url` 唔會撞 TDZ——會攞返 retry 之後最新嗰條 URL。
       const { itag, clen } = extractItagClen(url);
+      if (correlation) {
+        const { intent, request, attempt, generation } = correlation;
+        console.log('[playback-open]', JSON.stringify({ intent, request, attempt, generation, song: id,
+          status, resolution: resolutionGeneration(resolvedEntry), startMs: Math.round(started),
+          elapsedMs: Math.round(performance.now() - started), headersMs: ttfbMs, resolveMs, cold: !warm, retried }));
+      }
       logLine({
         id,
         yt: hymn.youtube_id,
@@ -328,27 +454,68 @@ export default function streamRoutes(getDb) {
     // exactly the ExoPlayer-timeout fingerprint this fix exists to catch.
     // This listener is purely additive (logging only) — it does NOT touch
     // doUnmark/controller/markStreaming, those stay exactly where they were.
-    res.on('close', () => {
-      finishLog(res.headersSent ? res.statusCode : 0, { aborted: !res.writableFinished });
-    });
+    let realPlayerReleased = false;
+    if (!isBgPrefetch) {
+      activeRealPlayers++;
+      lastRealPlayerAt = Date.now();
+      if (isStreamStartReq) lastRealStartAt = Date.now();
+      registerForegroundActivity(20000, { isStartup: isStreamStartReq });
+    }
+    const releaseRealPlayer = () => {
+      if (!isBgPrefetch && !realPlayerReleased) {
+        realPlayerReleased = true;
+        activeRealPlayers = Math.max(0, activeRealPlayers - 1);
+        lastRealPlayerAt = Date.now();
+      }
+    };
 
     let url;
+    let resolvedEntry;
+
+    res.on('close', () => {
+      releaseRealPlayer();
+      if (!res.writableFinished) trace?.mark('cancel');
+      finishLog(res.headersSent ? res.statusCode : 0, { aborted: !res.writableFinished });
+    });
+    if (res.destroyed) releaseRealPlayer();
+
+    // Hold background local-file prefetch (`Odely/* CFNetwork/*`) while a foreground
+    // track is in its 12s startup/HLS sprint so 100% of VPN bandwidth serves startup.
+    if (isBgPrefetch) {
+      let bgWaited = 0;
+      while ((isStartupSprintActive() || isForegroundResolving()) && bgWaited < 12000 && !res.destroyed) {
+        await new Promise((r) => setTimeout(r, 500));
+        bgWaited += 500;
+      }
+      if (res.destroyed) return;
+    }
+    trace?.mark('resolveStart');
     const resolveStart1 = Date.now();
     try {
       // APP-HANG-2026-08-17 —— playbackRetry:真人等緊出聲,唔好俾一個由
       // speculative 預取 arm 落嚟嘅舊 failCache entry 死擋(見 resolveAudio.js
       // FAIL_TTL_PLAYBACK_MS)。
-      url = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true });
+      const resolved = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true, foreground: !isBgPrefetch, returnEntry: !!correlation });
+      if (correlation) resolvedEntry = resolved;
+      url = resolvedEntry ? resolvedEntry.url : resolved;
     } catch (e) {
+      trace?.mark('resolveEnd');
+      trace?.mark('error');
       resolveMs += Date.now() - resolveStart1;
-      console.warn(`[${new Date().toISOString()}] ⚠️ stream resolve failed: id=${id} yt=${hymn.youtube_id} err=${e?.message || e}`);
+      console.warn(`[${new Date().toISOString()}] ⚠️ stream resolve failed: id=${id} yt=${hymn.youtube_id} err=${correlation ? 'failed' : (e?.message || e)}`);
       finishLog(502);
+      if (correlation?.owner) {
+        if (res.destroyed) return;
+        res.setHeader('X-Odely-Result', 'media-failed-v1');
+      }
       return res.status(502).json({ error: 'resolve failed' });
     }
+    trace?.mark('resolveEnd');
     resolveMs += Date.now() - resolveStart1;
 
     // 止血:登記「呢首歌播緊」,keep-warm 就唔會中途換佢個 URL / 唔會同串流爭資源。
     // 純附加,唔改下面 proxy 邏輯。refcount 應付 ExoPlayer 嘅多個 range 連線。
+    if (correlation?.owner && res.destroyed) return;
     markStreaming(hymn.youtube_id);
     let unmarked = false;
     const doUnmark = () => { if (!unmarked) { unmarked = true; unmarkStreaming(hymn.youtube_id); } };
@@ -420,7 +587,30 @@ export default function streamRoutes(getDb) {
       }
       return null;
     })();
-    const buffered = bufSource ? bufferedChunk : null;
+    let buffered = bufSource ? bufferedChunk : null;
+    if (buffered && isIosClient && /webm|opus/i.test(buffered.contentType || '')) {
+      if (!getResolveMeta(hymn.youtube_id)?.m4aUnavailable) {
+        console.warn(`[${new Date().toISOString()}] ⚠️ stream buffered iOS webm self-heal: id=${id} yt=${hymn.youtube_id} — evicting poisoned webm & re-resolving m4a`);
+        evictBufferedChunk(hymn.youtube_id);
+        bustCache(hymn.youtube_id);
+        buffered = null;
+        const healStart = Date.now();
+        try {
+          const healed = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true, foreground: !isBgPrefetch, returnEntry: !!correlation });
+          if (correlation) resolvedEntry = healed;
+          url = correlation ? resolvedEntry.url : healed;
+          resolveMs += Date.now() - healStart;
+        } catch (_) {
+          resolveMs += Date.now() - healStart;
+          finishLog(502);
+          return res.status(502).json({ error: 'resolve failed (webm heal)' });
+        }
+      } else {
+        console.warn(`[${new Date().toISOString()}] ⚠️ stream buffered iOS webm/opus unsupported: id=${id} yt=${hymn.youtube_id} content-type=${buffered.contentType}`);
+        finishLog(502);
+        return res.status(502).json({ error: 'format not supported on iOS' });
+      }
+    }
     // W1(STARTUP-ROOTFIX-EXEC-BC-20260831 §1.2.4):bufferCache 命中率,獨立
     // 於上面 `warm`(URL resolve cache)嘅另一層觀測。淨係喺真係做咗查詢
     // (rangeStart != null,即 getBufferedChunk 有被 call 到)先計一次。
@@ -452,7 +642,6 @@ export default function streamRoutes(getDb) {
         res.status(200);
       }
       ttfbMs = Date.now() - reqStart;
-      res.write(chunk);
 
       // 呢個 range 想要嘅嘢係咪已經全部喺 buffer 入面?(例如 AVFoundation
       // 成日發嘅細 range,好似 bytes=49152-65535,成個 request 都喺 buffer
@@ -460,16 +649,29 @@ export default function streamRoutes(getDb) {
       const wantsBeyondBuffer = clientRange
         ? (parsedRange.end == null || parsedRange.end + 1 > base + arr.length) && (base + arr.length) < total
         : (totalLength && (base + arr.length) < totalLength);
+      if (!wantsBeyondBuffer && isBgPrefetch) {
+        sendBufferWithBgPacing(chunk, res, finishLog);
+        return;
+      }
+      res.write(chunk);
       if (wantsBeyondBuffer) {
         try {
           const restRangeEnd = (parsedRange && parsedRange.end != null) ? `${parsedRange.end}` : '';
-          const rest = await fetch(url, { method: 'GET', headers: { Range: `bytes=${base + arr.length}-${restRangeEnd}` }, signal: controller.signal });
+          const rest = await mediaFetch(url, { method: 'GET', headers: { Range: `bytes=${base + arr.length}-${restRangeEnd}` }, signal: controller.signal }, 'stream-buffered-tail');
           if ((rest.status === 200 || rest.status === 206) && rest.body) {
             const restBody = Readable.fromWeb(rest.body);
+            if (trace) restBody.once('data', () => trace.mark('firstByte'));
             restBody.on('error', () => { if (!res.writableEnded) res.destroy(); });
-            restBody.pipe(res);
+            if (isBgPrefetch) {
+              const pacer = createBgPacingTransform();
+              pacer.on('error', () => { if (!res.writableEnded) res.destroy(); });
+              restBody.pipe(pacer).pipe(res);
+            } else {
+              restBody.pipe(res);
+            }
             return;
           }
+          trace?.mark('error');
           try { await rest.body?.cancel?.(); } catch (_) {}
         } catch (_) { /* 落返去下面 —— header 應承咗嘅 bytes 送唔齊,要硬斷 */ }
         // BATCH5 §7.5:行到呢度 = 續播 fetch 失敗(catch 或非 200/206)——
@@ -504,39 +706,76 @@ export default function streamRoutes(getDb) {
     // playback into an infinite buffer (the "正在載入" hang). When the client
     // didn't ask for a range we request the whole thing as `bytes=0-` purely to
     // dodge the throttle, then present the result to the client as a plain 200.
-    const doFetch = (u) => fetch(u, {
-      method: isHead ? 'HEAD' : 'GET',
-      headers: { Range: clientRange || 'bytes=0-' },
-      signal: controller.signal,
-    });
-
-    // ⚠️ 2026-07-29 Eric「新歌十幾秒」診斷(Opus 5 覆核揪出):真正撞 ExoPlayer 8s
-    // timeout 嘅位唔係 resolve 慢(嗰截通常 2-6s),係呢度——冷歌第一次連去
-    // googlevideo 個 CDN edge,實測有時會頂唔順、成 10s 先 502(冷 edge 冇做過
-    // TLS/未定位過檔案)。舊碼淨係 403/410(URL 過期)先會 bust+重試,呢種「連線
-    // 本身失敗/其他壞 status」一律直接 502,冇得救,亦冇 log,完全飛盲。而家
-    // 統一晒:唔理邊種失敗,一律 log(先至知係邊個 branch 中招)+ bust cache +
-    // 重新 resolve + 再試一次先死心——換條新 URL 好多時等於換咗個 CDN edge,
-    // 好返嘅機會好高。
-    // HLS-PREFLIGHT-EXEC-20260907 §2.2 —— 純記帳,唔改任何重試決策/timing:
-    // 記低 attemptFetch() 頭一次(§508 嗰個 `!upstream` 分支)撞到嘅 bad
-    // status,俾嗰處 call recordUpstream403() 答「呢次係咪 403」。
-    let lastBadStatus = null;
-    async function attemptFetch(u) {
+    const doFetchWithHeaderTimeout = async (u, headerTimeoutMs) => {
+      const attemptCtrl = new AbortController();
+      const onClientAbort = () => { try { attemptCtrl.abort(); } catch (_) {} };
+      if (controller.signal.aborted) {
+        attemptCtrl.abort();
+      } else {
+        controller.signal.addEventListener('abort', onClientAbort, { once: true });
+      }
+      const headerTimer = setTimeout(() => {
+        try { attemptCtrl.abort(new Error('upstream header timeout')); } catch (_) {}
+      }, headerTimeoutMs);
+      if (headerTimer.unref) headerTimer.unref();
       try {
-        const r = await doFetch(u);
+        const r = await mediaFetch(u, {
+          method: isHead ? 'HEAD' : 'GET',
+          headers: { Range: clientRange || 'bytes=0-' },
+          signal: attemptCtrl.signal,
+        });
+        clearTimeout(headerTimer);
+        return r;
+      } catch (e) {
+        clearTimeout(headerTimer);
+        controller.signal.removeEventListener('abort', onClientAbort);
+        throw e;
+      }
+    };
+
+    let lastBadStatus = null;
+    async function attemptFetchSingle(u, headerTimeoutMs = 8000) {
+      try {
+        const r = await doFetchWithHeaderTimeout(u, headerTimeoutMs);
         if (r.status === 200 || r.status === 206) return r;
         lastBadStatus = r.status;
+        trace?.mark('error');
+        if (correlation) console.log('[playback-media]', JSON.stringify({
+          request: correlation.request, status: r.status, retry: retried,
+          resolution: resolutionGeneration(resolvedEntry),
+          elapsedMs: Math.round(performance.now() - started),
+        }));
         console.warn(`[${new Date().toISOString()}] ⚠️ stream upstream bad status: id=${id} yt=${hymn.youtube_id} status=${r.status}`);
-        // 唔consume嘅 body 喺 undici 底下會揸住個連線直到 GC——呢個分支而家
-        // 觸發得比之前(淨係 403/410)密好多,要即刻放手,唔留手尾。
         try { r.body?.cancel(); } catch (_) {}
         return null;
       } catch (e) {
-        if (controller.signal.aborted) throw e; // 客戶端自己走咗,唔使 retry(但 Fix D:要 log)
-        console.warn(`[${new Date().toISOString()}] ⚠️ stream upstream fetch threw: id=${id} yt=${hymn.youtube_id} err=${e?.message || e}`);
+        trace?.mark(controller.signal.aborted ? 'cancel' : 'error');
+        if (controller.signal.aborted) throw e;
+        const causeTag = e?.cause?.code || e?.cause?.name || '-';
+        console.warn(`[${new Date().toISOString()}] ⚠️ stream upstream fetch threw: id=${id} yt=${hymn.youtube_id} cause=${causeTag} err=${correlation ? 'failed' : (e?.message || e)}`);
         return null;
       }
+    }
+
+    async function attemptFetch(u) {
+      if (correlation?.owner) {
+        return attemptFetchSingle(u, 8000);
+      }
+      const candidates = buildMnFailoverCandidates(u);
+      const perCandTimeoutMs = candidates.length > 1 ? 4200 : 8000;
+      for (let i = 0; i < candidates.length; i++) {
+        if (controller.signal.aborted) break;
+        const candUrl = candidates[i];
+        const r = await attemptFetchSingle(candUrl, perCandTimeoutMs);
+        if (r) {
+          if (candUrl !== url) {
+            url = candUrl;
+            promoteWorkingUrl(hymn.youtube_id, candUrl);
+          }
+          return r;
+        }
+      }
+      return null;
     }
 
     // 分開兩個 try/catch:attemptFetch 拋出嘅淨係「客戶端自己 abort 咗」(見上面
@@ -546,10 +785,35 @@ export default function streamRoutes(getDb) {
     let upstream;
     try {
       upstream = await attemptFetch(url);
+      // Fast same-URL retry on transient network error (`lastBadStatus === null`,
+      // i.e. not 403/410). Previously, a single transient `fetch failed` caused an
+      // unconditional `bustCache()` + cold `yt-dlp` re-resolve (6-10s stall + risk
+      // of format change mid-stream). Retrying the healthy signed URL once recovers
+      // in ~0.5s without burning yt-dlp or invalidating cache.
+      if (!upstream && lastBadStatus === null && !correlation?.owner && !controller.signal.aborted) {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 200);
+          controller.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+        });
+        if (!controller.signal.aborted) {
+          retried = true;
+          upstream = await attemptFetch(url);
+        }
+      }
     } catch (_) {
       // Fix D: 呢個係 ExoPlayer 8s timeout 嘅指紋分支,一定要 log。
       finishLog(502, { aborted: true });
       return res.status(502).json({ error: 'upstream fetch aborted' });
+    }
+
+    if (!upstream && correlation?.owner) {
+      const denied = lastBadStatus === 403;
+      if (denied) invalidateGeneration(cache, hymn.youtube_id, resolvedEntry, url, bustCache);
+      if (res.destroyed) return;
+      recordUpstream403('stream', denied);
+      res.setHeader('X-Odely-Result', denied ? 'media-denied-v1' : 'media-failed-v1');
+      finishLog(502);
+      return res.status(502).json({ error: 'upstream fetch failed' });
     }
 
     if (!upstream) {
@@ -575,20 +839,27 @@ export default function streamRoutes(getDb) {
           controller.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
         });
       }
+      trace?.mark('loadRetry');
       retried = true;
       const preRetryUrl = url;
       bustCache(hymn.youtube_id);
+      trace?.mark('retryResolveStart');
       const resolveStart2 = Date.now();
       try {
         // APP-HANG-2026-08-17 —— 同上。呢條路徑本來就係「頭一次 fetch 唔得,幫
         // 用戶再試」,俾 failCache 擋死等於白行咗個 backoff。
-        url = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true });
+        const resolved = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true, foreground: !isBgPrefetch, returnEntry: !!correlation });
+        if (correlation) resolvedEntry = resolved;
+        url = correlation ? resolvedEntry.url : resolved;
       } catch (e) {
+        trace?.mark('retryResolveEnd');
+        trace?.mark('error');
         resolveMs += Date.now() - resolveStart2;
-        console.warn(`[${new Date().toISOString()}] ⚠️ stream retry resolve failed: id=${id} yt=${hymn.youtube_id} err=${e?.message || e}`);
+        console.warn(`[${new Date().toISOString()}] ⚠️ stream retry resolve failed: id=${id} yt=${hymn.youtube_id} err=${correlation ? 'failed' : (e?.message || e)}`);
         finishLog(502);
         return res.status(502).json({ error: 'resolve failed (retry)' });
       }
+      trace?.mark('retryResolveEnd');
       resolveMs += Date.now() - resolveStart2;
 
       // STREAM-MIDTRACK-SILENCE-ROOTCAUSE-2026-08-12 §5.2:resolveAudio.js 自己
@@ -627,13 +898,52 @@ export default function streamRoutes(getDb) {
     // PlaybackError retry→skip 邏輯接手,好過畀 AVFoundation 拋一個 native
     // decode error、有機會冇俾 JS 層接到就靜靜哋卡住。Android 完全唔受影響
     // (呢個 if 淨係喺 UA 含 AppleCoreMedia 先入到)。
-    const upstreamContentType = upstream.headers.get('content-type') || '';
-    const isAppleClient = /AppleCoreMedia/i.test(req.headers['user-agent'] || '');
-    if (isAppleClient && /webm|opus/i.test(upstreamContentType)) {
+    let upstreamContentType = upstream.headers.get('content-type') || '';
+    if (isIosClient && /webm|opus/i.test(upstreamContentType)) {
       try { await upstream.body?.cancel?.(); } catch (_) {}
-      console.warn(`[${new Date().toISOString()}] ⚠️ stream iOS webm/opus unsupported: id=${id} yt=${hymn.youtube_id} content-type=${upstreamContentType}`);
-      finishLog(502);
-      return res.status(502).json({ error: 'format not supported on iOS' });
+      if (!retried && !getResolveMeta(hymn.youtube_id)?.m4aUnavailable) {
+        console.warn(`[${new Date().toISOString()}] ⚠️ stream live iOS webm self-heal: id=${id} yt=${hymn.youtube_id} — busting cache & re-resolving m4a`);
+        retried = true;
+        evictBufferedChunk(hymn.youtube_id);
+        bustCache(hymn.youtube_id);
+        const healStart = Date.now();
+        try {
+          const healed = await resolveAudioUrl(hymn.youtube_id, { playbackRetry: true, foreground: !isBgPrefetch, returnEntry: !!correlation });
+          if (correlation) resolvedEntry = healed;
+          url = correlation ? resolvedEntry.url : healed;
+          resolveMs += Date.now() - healStart;
+          upstream = await attemptFetch(url);
+        } catch (_) {
+          resolveMs += Date.now() - healStart;
+          upstream = null;
+        }
+        if (!upstream) {
+          finishLog(502, { aborted: controller.signal.aborted });
+          return res.status(502).json({ error: 'upstream fetch failed after webm heal' });
+        }
+        upstreamContentType = upstream.headers.get('content-type') || '';
+      }
+      if (/webm|opus/i.test(upstreamContentType)) {
+        console.warn(`[${new Date().toISOString()}] ⚠️ stream iOS webm/opus unsupported: id=${id} yt=${hymn.youtube_id} content-type=${upstreamContentType}`);
+        try { await upstream.body?.cancel?.(); } catch (_) {}
+        finishLog(502);
+        return res.status(502).json({ error: 'format not supported on iOS' });
+      }
+    }
+
+    // Guard against iOS background prefetch downloading 50-136MB long instrumentals
+    // (e.g. id=823 clen=136.5MB) over the ~131 KB/s VPN link.
+    if (isBgPrefetch) {
+      const crHeader = upstream.headers.get('content-range');
+      const clMatch = crHeader && /\/(\d+)$/.exec(crHeader);
+      const totalUpstreamBytes = clMatch
+        ? Number(clMatch[1])
+        : Number(upstream.headers.get('content-length') || 0);
+      if (totalUpstreamBytes > BG_PREFETCH_MAX_BYTES) {
+        try { await upstream.body?.cancel?.(); } catch (_) {}
+        finishLog(413);
+        return res.status(413).json({ error: 'track too large for background prefetch' });
+      }
     }
 
     // 真 TTFB 定格位:upstream response header 已經到手,再落去就係寫 header
@@ -668,6 +978,7 @@ export default function streamRoutes(getDb) {
     // 'uncaughtException' and leaves the client connection half-broken (which
     // is exactly what made ExoPlayer hang on "loading" forever).
     const body = Readable.fromWeb(upstream.body);
+    if (trace) body.once('data', () => trace.mark('firstByte'));
     body.on('error', () => { if (!res.writableEnded) res.destroy(); });
 
     // STREAM-MIDTRACK-SILENCE-ROOTCAUSE-2026-08-12:iOS fMP4 duration-doubling
@@ -766,7 +1077,7 @@ export default function streamRoutes(getDb) {
             console.log(`[w4rescue] ${new Date().toISOString()} id=${rescueId} yt=${rescueYt} fired=0 skipped=inFlight clientAborted=${clientAborted}`);
             return;
           }
-          if (anyStreaming()) { // 呢一刻仲有嘢播緊(自己另一條連線,或者第二首)——讓路
+          if (anyStreaming() || isRealPlayerActive() || isForegroundResolving()) { // 呢一刻仲有嘢播緊(含 HLS 分片間隔)——讓路
             console.log(`[w4rescue] ${new Date().toISOString()} id=${rescueId} yt=${rescueYt} fired=0 skipped=anyStreaming clientAborted=${clientAborted}`);
             return;
           }
@@ -804,6 +1115,15 @@ export default function streamRoutes(getDb) {
       });
     }
 
+    const targetSink = (() => {
+      if (!isBgPrefetch) return res;
+      const pacer = createBgPacingTransform();
+      pacer.on('error', () => { if (!res.writableEnded) res.destroy(); });
+      res.on('close', () => { if (!pacer.destroyed) pacer.destroy(); });
+      pacer.pipe(res);
+      return pacer;
+    })();
+
     if (startsAtZero) {
       const HEAD_BYTES = 4096;
       let head = Buffer.alloc(0);
@@ -815,19 +1135,19 @@ export default function streamRoutes(getDb) {
         done = true;
         body.pause();
         try { zeroFragmentedMp4Durations(head); } catch (_) {}
-        res.write(head);
+        targetSink.write(head);
         body.resume();
-        body.pipe(res);
+        body.pipe(targetSink);
       });
       body.on('end', () => {
         if (!done) { // 成個檔案細過 HEAD_BYTES(理論上唔會,音訊檔一定大過 4KB)
           try { zeroFragmentedMp4Durations(head); } catch (_) {}
-          res.end(head);
+          targetSink.end(head);
         }
       });
       return;
     }
-    body.pipe(res);
+    body.pipe(targetSink);
   });
 
   return router;

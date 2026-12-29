@@ -9,11 +9,10 @@
 
 import initSqlJs from 'sql.js';
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const USER_DB_PATH = path.join(__dirname, '..', 'users.db');
+export const USER_DB_PATH = path.join(storageRoot, 'users.db');
 
 function initSchema(db) {
   db.run(`CREATE TABLE IF NOT EXISTS users (
@@ -135,7 +134,7 @@ export async function getUserDb() {
   if (!dbPromise) {
     dbPromise = (async () => {
       const SQL = await initSqlJs();
-      const db = fs.existsSync(USER_DB_PATH)
+      const db = (process.env.ODELY_BACKEND_STORAGE_ROOT || fs.existsSync(USER_DB_PATH))
         ? new SQL.Database(fs.readFileSync(USER_DB_PATH))
         : new SQL.Database();
       initSchema(db);

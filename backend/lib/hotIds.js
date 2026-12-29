@@ -13,11 +13,10 @@
 // 指去隔離 scratch 路徑,production 冇設呢個 env 就寫真身 `backend/cache/
 // hot-ids.json`(呢個目錄成個 gitignore 咗,唔會入 repo)。
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_HOT_IDS_FILE = path.join(__dirname, '..', 'cache', 'hot-ids.json');
+const DEFAULT_HOT_IDS_FILE = path.join(storageRoot, 'cache', 'hot-ids.json');
 const HOT_IDS_FILE = process.env.HOT_IDS_FILE || DEFAULT_HOT_IDS_FILE;
 const HOT_IDS_DIR = path.dirname(HOT_IDS_FILE);
 

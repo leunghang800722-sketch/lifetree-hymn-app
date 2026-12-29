@@ -3,12 +3,11 @@
 
 import { Router } from 'express';
 import fs from 'fs';
+import { storageRoot } from '../lib/storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { recordDeprecatedRouteHit } from '../lib/opsMetrics.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const BIBLE_VERSES_PATH = path.join(__dirname, '..', 'data', 'bible-verses.json');
+const BIBLE_VERSES_PATH = path.join(storageRoot, 'data', 'bible-verses.json');
 
 const router = Router();
 

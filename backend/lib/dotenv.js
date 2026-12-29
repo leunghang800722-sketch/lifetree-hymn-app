@@ -13,11 +13,10 @@
 // 喺 `authSecret.js` 嘅 `process.exit(1)` 度死——因為 `.env` 冇機會喺
 // authSecret.js 評估之前讀入,就算檔案本身存在都嚟唔切。
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ENV_FILE = path.join(__dirname, '..', '.env');
+const ENV_FILE = path.join(storageRoot, '.env');
 
 try {
   const raw = fs.readFileSync(ENV_FILE, 'utf8');

@@ -49,6 +49,7 @@
 # `launchctl list | grep hymnapp` 要啱啱好 7 個 job,加 hymnapp job 會令佢哋以為出事。
 
 set -u
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TOOLS="$REPO/backend/tools"
 LINK="$TOOLS/yt-dlp"                 # 全 app 唯一嘅 canonical path(symlink)
@@ -83,6 +84,49 @@ run_capped() {  # run_capped <秒> <cmd...>
   perl -e 'alarm shift; exec @ARGV or exit 127' "$@" 2>/dev/null
 }
 
+# 對齊 backend buildMnFailoverCandidates:第一站 googlevideo GGC 彈 403/timeout 時,自動試 URL 內置 mn= Google 主幹備用站
+curl_midrange_with_mn_failover() { # $1=url $2=range $3=timeout
+  local u="$1" rng="$2" to="$3" c alt
+  c=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$to" -r "$rng" "$u" 2>/dev/null)
+  if [[ "$c" == "206" ]]; then echo "$c"; return 0; fi
+  if [[ "$c" == "403" || "$c" == "000" || -z "$c" ]]; then
+    while IFS= read -r alt; do
+      [[ -n "$alt" ]] || continue
+      local c2
+      c2=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -r "$rng" "$alt" 2>/dev/null)
+      if [[ "$c2" == "206" ]]; then echo "$c2"; return 0; fi
+      [[ -n "$c2" && "$c2" != "000" ]] && c="$c2"
+    done < <(/usr/bin/python3 - "$u" <<'PY' 2>/dev/null
+import re, sys, urllib.parse
+u = sys.argv[1].strip()
+p = urllib.parse.urlsplit(u)
+m = re.match(r'^(rr\d+)---([a-z0-9-]+)\.googlevideo\.com$', p.hostname or '', re.I)
+if not m: sys.exit(0)
+orig_rr = m.group(1).lower()
+q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+mns = [x.strip().lower() for x in (q.get('mn', [''])[0]).split(',') if re.match(r'^[a-z0-9-]+$', x.strip().lower())]
+seen, out = {(p.hostname or '').lower()}, []
+def add(rr, sn):
+    if len(out) >= 3: return
+    h = f"{rr}---{sn}.googlevideo.com"
+    if h in seen: return
+    seen.add(h)
+    q2 = dict(q)
+    if 'fallback_count' not in q2: q2['fallback_count'] = ['1']
+    nq = urllib.parse.urlencode(q2, doseq=True)
+    out.append(urllib.parse.urlunsplit((p.scheme, h, p.path, nq, p.fragment)))
+for sn in mns[1:]:
+    for rr in (orig_rr, 'rr1', 'rr2', 'rr3'):
+        add(rr, sn)
+if mns and orig_rr != 'rr1':
+    add('rr1', mns[0])
+print('\n'.join(out))
+PY
+    )
+  fi
+  echo "$c"
+}
+
 # ── 0. 搞清楚邊個 slot 現役、邊個閒置 ──────────────────────────────
 active_target="$(readlink "$LINK" 2>/dev/null || true)"
 case "$active_target" in
@@ -113,8 +157,8 @@ if [[ ! -x "$IDLE/bin/python3" ]]; then
     exit 0
   fi
 fi
-say "pip install --pre yt-dlp 落 slot $IDLE_NAME"
-if ! "$IDLE/bin/pip" install -q --upgrade --pre "yt-dlp[default]" >/dev/null 2>&1; then
+say "pip install --pre yt-dlp + bgutil-ytdlp-pot-provider 落 slot $IDLE_NAME"
+if ! "$IDLE/bin/pip" install -q --upgrade --pre "yt-dlp[default]" bgutil-ytdlp-pot-provider >/dev/null 2>&1; then
   hist "pip-failed(現役維持 $cur)"
   {
     echo ""
@@ -140,6 +184,12 @@ fi
 
 
 # ── 3. Canary(全部用閒置 slot 嗰個新版本)────────────────────────
+pot_js="$HOME/.hymn-deploy/bgutil-pot-server/server/build/main.js"
+if [[ -f "$pot_js" ]] && ! /usr/bin/python3 -c 'import socket;s=socket.create_connection(("127.0.0.1",4416),0.5);s.close()' 2>/dev/null; then
+  ( cd "$(dirname "$(dirname "$pot_js")")" && nohup node "$pot_js" --port 4416 >>/tmp/hymn_bgutil_pot.log 2>&1 & ) 2>/dev/null
+  sleep 2
+  curl -s -m 20 -X POST http://127.0.0.1:4416/get_pot -H "Content-Type: application/json" -d '{"content_binding":"PG_J_0gsMXA"}' >/dev/null 2>&1 || true
+fi
 canary_ok=0; canary_detail=""
 newver=$(run_capped 60 "$NEW" --version | tr -d '\n')
 if [[ "$newver" != "$latest" ]]; then
@@ -148,13 +198,14 @@ else
   pass=0
   for yid in "${CANARY_IDS[@]}"; do
     u=$(run_capped "$RESOLVE_TIMEOUT" "$NEW" -f "bestaudio[ext=m4a]/bestaudio" \
+        -4 --extractor-args "youtube:player_client=web_music;skip=hls,translated_subs" \
         --get-url --no-playlist "https://www.youtube.com/watch?v=$yid" | head -1)
     if [[ "$u" != http* ]]; then
       canary_detail="$canary_detail ② $yid resolve 失敗;"
       say "  canary $yid → resolve FAIL"
       continue
     fi
-    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$CURL_TIMEOUT" -r "$MID_RANGE" "$u" 2>/dev/null)
+    code=$(curl_midrange_with_mn_failover "$u" "$MID_RANGE" "$CURL_TIMEOUT")
     say "  canary $yid → mid-range HTTP ${code:-timeout}"
     if [[ "$code" == "206" ]]; then
       pass=$((pass+1))

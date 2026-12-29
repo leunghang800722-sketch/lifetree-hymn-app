@@ -13,11 +13,10 @@
 
 import initSqlJs from 'sql.js';
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const DB_PATH = path.join(__dirname, '..', 'hymns.db');
+export const DB_PATH = path.join(storageRoot, 'hymns.db');
 
 function computeDataVersion() {
   try {

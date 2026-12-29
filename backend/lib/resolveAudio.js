@@ -7,16 +7,20 @@
 import { exec as execCb } from 'child_process';
 import { promisify } from 'util';
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { zeroFragmentedMp4Durations } from './fixFragmentedMp4Duration.js';
 import { YTDLP } from './ytdlpBin.js';
+import { ensurePotServer } from './potServer.js';
+import { initYtdlpPool, tryResolveFromPool } from './ytdlpWorkerPool.js';
 import { recordResolveAttempt, recordResolveOutcome, recordBotCheckCooldown, recordBotCheckHit } from './opsMetrics.js';
+import { traceUpstreamMedia } from './mediaRefusal.js';
+import { extractItagClen } from './urlItagClen.js';
 
 const exec = promisify(execCb);
 
 const cache = new Map(); // youtubeId -> { url, expiresAt }
-const inFlight = new Map(); // youtubeId -> Promise<string>
+const inFlight = new Map(); // youtubeId -> Promise<cache entry>
 const failCache = new Map(); // youtubeId -> failedUntil (ms)
 
 const DEFAULT_TTL_MS = 4 * 60 * 60 * 1000; // fallback when expire= can't be parsed
@@ -47,7 +51,10 @@ const FAIL_TTL_PLAYBACK_MS = 60 * 1000;
 
 // §2b PERF-FAST-START-PLAN:冷 resolve timeout 由 30s → 12s。實測冷 resolve 6.6s,
 // 12s 綽綽有餘;死鏈全 fail 由最壞 90s(3×30)縮到 36s(3×12)。
+// 2026-12-01 VPN(~106 KB/s)實測修正:warm Python pool 免載 player.js 維持 12s;
+// CLI exec 冷啟動要拉 player.js 實測常貼近 11-14s,12s 會誤殺第一招跌落第二招,放寬至 18s。
 const RESOLVE_TIMEOUT_MS = 12000;
+const CLI_RESOLVE_TIMEOUT_MS = 18000;
 // ⚠️ 2026-07-20 止血:parallel resolve **預設關咗**(要開先 RESOLVE_PARALLEL=1)。
 // 點解:tv 同 default 係兩個唔同 YouTube client,`bestaudio[ext=m4a]` 揀到嘅可能係
 // **唔同 itag / bitrate / 檔案大細**。平行 race 邊個贏唔一定,所以同一首歌喺唔同時間
@@ -77,28 +84,109 @@ export function unmarkStreaming(id) {
 export function isStreaming(id) { return (streaming.get(id) || 0) > 0; }
 export function anyStreaming() { return streaming.size > 0; }
 
+let foregroundResolveCount = 0;
+export function isForegroundResolving() { return foregroundResolveCount > 0; }
+export function markForegroundResolveStart() { foregroundResolveCount++; }
+export function markForegroundResolveEnd() { if (foregroundResolveCount > 0) foregroundResolveCount--; }
+
+// Preemptible background warm/preverify tracking:
+// On a ~106-131 KB/s VPN link, an in-flight background `warmBuffer` download
+// saturates 100% of upstream bandwidth. The instant a real user hits `/api/hls/*`
+// or foreground `/api/stream/*`, `registerForegroundActivity()` aborts every
+// active background warm HTTP stream in <1ms so foreground playback gets 100%
+// of the VPN pipe immediately.
+const activeBgWarmControllers = new Set();
+let foregroundActiveUntil = 0;
+let startupGateUntil = 0;
+
+export function registerForegroundActivity(windowMs = 20000, { isStartup = false } = {}) {
+  const now = Date.now();
+  if (windowMs > 0) {
+    foregroundActiveUntil = Math.max(foregroundActiveUntil, now + windowMs);
+  }
+  if (isStartup) {
+    startupGateUntil = Math.max(startupGateUntil, now + 12000);
+  }
+  let aborted = 0;
+  for (const ctrl of activeBgWarmControllers) {
+    try {
+      ctrl.abort(new Error('preempted by foreground playback'));
+      aborted++;
+    } catch (_) {}
+  }
+  activeBgWarmControllers.clear();
+  return aborted;
+}
+
+export function isForegroundMediaActive() {
+  return anyStreaming() || isForegroundResolving() || Date.now() < foregroundActiveUntil;
+}
+
+export function isStartupGateActive() {
+  return isForegroundResolving() || Date.now() < startupGateUntil;
+}
+
+export function __resetForegroundActivityForTest() {
+  foregroundActiveUntil = 0;
+  startupGateUntil = 0;
+  for (const ctrl of activeBgWarmControllers) {
+    try { ctrl.abort(); } catch (_) {}
+  }
+  activeBgWarmControllers.clear();
+}
+
+function runWithPreemptibleBgSignal(timeoutMs, fn) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => {
+    try { ctrl.abort(new Error('bg warm timeout')); } catch (_) {}
+  }, timeoutMs);
+  if (timer.unref) timer.unref();
+  activeBgWarmControllers.add(ctrl);
+  return Promise.resolve()
+    .then(() => fn(ctrl.signal))
+    .finally(() => {
+      clearTimeout(timer);
+      activeBgWarmControllers.delete(ctrl);
+    });
+}
+
+ensurePotServer();
+initYtdlpPool();
+
 // ⚠️ 2026-09-06 DEEP-AUDIT W2 §C9:`youtube:player_client=tv` 策略實測 14 日
-// 1087 次 tries / 0 次 ok(ops-metrics.json,見 DEEP-AUDIT-ROOTCAUSE-20260906.md
-// §C9 V-5),每次白蝕 37.5 秒——串行 fallback 之下呢 37.5 秒直接計入注定失敗
-// resolve 嘅總時長(~76 秒),而 client watchdog 死線只係 10-20 秒級,所以呢個
-// dead strategy 100% 只表現為「跳歌/冇聲」。**唔刪 code**——YouTube 隨時再變,
-// 留低一鍵回滾嘅手勢:預設唔加入,`RESOLVE_TV=1` 先加返入 STRATEGIES。
-// 回滾條件(寫死俾之後量度用):7 日內 resolve.fail 率升穿 6%(現 4.93%)。
+// 1087 次 tries / 0 次 ok,預設唔加入,`RESOLVE_TV=1` 先加返入 STRATEGIES。
 const RESOLVE_TV = process.env.RESOLVE_TV === '1';
-const TV_STRATEGY = { name: 'youtube:player_client=tv', fmt: 'bestaudio[ext=m4a]/bestaudio', extra: '--extractor-args "youtube:player_client=tv"' };
-const STRATEGIES = [
-  { name: 'default', fmt: 'bestaudio[ext=m4a]/bestaudio', extra: '' },
+const FAST_SKIP_ARGS = '-4 --extractor-args "youtube:skip=hls,translated_subs"';
+const WEB_MUSIC_ARGS = '-4 --extractor-args "youtube:player_client=web_music;skip=hls,translated_subs"';
+const WEB_EMBEDDED_ARGS = '-4 --extractor-args "youtube:player_client=web_embedded;skip=hls,translated_subs"';
+const TV_STRATEGY = { name: 'youtube:player_client=tv', fmt: 'bestaudio[ext=m4a]/bestaudio', extra: '-4 --extractor-args "youtube:player_client=tv;skip=hls,translated_subs"' };
+// 2026-12-22 rootfix:固定共享 VPN IP 被 YouTube 對 default/ios/android/tv/web 無登入請求長期擋 bot-check,
+// 而 web_music + 本機 bgutil PO-Token(127.0.0.1:4416)免帳號免轉 VPN 直接出純正 itag=140(audio/mp4 帶 sidx,~2.7s 全段 206);
+// 非 Music 類別嘅教會見證/短片由第 2 招 web_embedded(bestaudio[ext=m4a]/bestaudio/18)兜底同樣全段 206。
+export const STRATEGIES = [
+  { name: 'web_music', fmt: 'bestaudio[ext=m4a]/bestaudio', extra: WEB_MUSIC_ARGS },
+  { name: 'web_embedded', fmt: 'bestaudio[ext=m4a]/bestaudio/18', extra: WEB_EMBEDDED_ARGS },
   ...(RESOLVE_TV ? [TV_STRATEGY] : []),
-  { name: 'default-any', fmt: 'bestaudio', extra: '' },
+  { name: 'default', fmt: 'bestaudio[ext=m4a]/bestaudio', extra: FAST_SKIP_ARGS },
 ];
 // 啟動時記一行,令 restart 後可以喺 /tmp/hymn_backend.log 核實邊個策略名單真係生效。
 console.log(`[resolve] strategies=${STRATEGIES.map((s) => s.name).join(',')}`);
 
+export function isWebmAudioUrl(url) {
+  const s = String(url || '');
+  if (!s) return false;
+  return /[?&]mime=audio(?:%2F|\/)(?:webm|ogg)/i.test(s)
+    || /[?&]itag=(?:249|250|251|600)(?:&|$)/.test(s);
+}
+
+export function isPoisonedWebmEntry(entry) {
+  return !!(entry && isWebmAudioUrl(entry.url) && !entry.m4aUnavailable);
+}
+
 // ── §1a URL cache 持久化落碟 ──────────────────────────────────────
 // backend 重啟即全冷嘅缺口:每次寫入 debounce flush 落 cache/resolve-cache.json,
 // 開機讀返、棄咗過期嘅。存嘅只係網址 + 過期時間。
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_DIR = path.join(__dirname, '..', 'cache');
+const CACHE_DIR = path.join(storageRoot, 'cache');
 const CACHE_FILE = path.join(CACHE_DIR, 'resolve-cache.json');
 let flushTimer = null;
 
@@ -127,10 +215,21 @@ function loadCacheFromDisk() {
     const obj = JSON.parse(raw);
     const now = Date.now();
     let n = 0;
+    let purgedWebm = 0;
     for (const [id, v] of Object.entries(obj)) {
-      if (v && typeof v.url === 'string' && v.expiresAt > now) { cache.set(id, v); n++; }
+      if (v && typeof v.url === 'string' && v.expiresAt > now) {
+        if (isPoisonedWebmEntry(v)) {
+          purgedWebm++;
+          continue;
+        }
+        cache.set(id, v);
+        n++;
+      }
     }
-    if (n) console.log(`🗃️  resolve-cache:由碟載返 ${n} 條未過期 URL`);
+    if (n || purgedWebm) {
+      console.log(`🗃️  resolve-cache:由碟載返 ${n} 條未過期 URL` + (purgedWebm ? `（已自動剔除 ${purgedWebm} 條舊 webm 污染快取）` : ''));
+    }
+    if (purgedWebm > 0) scheduleFlush();
   } catch (_) { /* 第一次冇檔,正常 */ }
 }
 loadCacheFromDisk();
@@ -202,7 +301,10 @@ export function __rateLimitStateForTest(set) {
   }
   return { streak: ytRateLimitStreak, until: ytRateLimitedUntil, baseUntil: ytRateLimitedBaseUntil };
 }
-function isRateLimitError(msg) {
+export function isRateLimitCooldownActive() {
+  return Date.now() < ytRateLimitedUntil;
+}
+export function isRateLimitError(msg) {
   return /HTTP Error 429|Too Many Requests|Sign in to confirm you.{0,3}re not a bot/i.test(String(msg || ''));
 }
 
@@ -211,21 +313,50 @@ function isRateLimitError(msg) {
 // 後備招救到幾多」無從得知——只可以靠反推,而舊統計又溝埋咗 2026-08-22 yt-dlp
 // 統一之前嗰啲壞 binary 年代嘅數,唔準。而家由呢一刻起收乾淨數據。
 // 純加 log/計數器,exec 命令、timeout、成功/失敗判斷、拋咩 error 全部冇郁。
-function runStrategy(youtubeId, strat) {
-  const t0 = Date.now();
+let resolverOverrideForTest = null;
+export function __setResolverForTest(fn) {
+  resolverOverrideForTest = typeof fn === 'function' ? fn : null;
+}
+
+function execStrategyCli(youtubeId, strat, timeoutMs = CLI_RESOLVE_TIMEOUT_MS) {
   return exec(
     `"${YTDLP}" -f "${strat.fmt}" ${strat.extra} --get-url --no-playlist "https://www.youtube.com/watch?v=${youtubeId}"`,
-    { timeout: RESOLVE_TIMEOUT_MS }
-  ).then(({ stdout }) => {
-    const url = stdout.trim();
+    {
+      timeout: timeoutMs,
+      env: {
+        ...process.env,
+        PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || '/usr/bin:/bin'}`,
+      },
+    }
+  ).then(({ stdout }) => ({ rawUrl: stdout.trim(), via: 'exec' }));
+}
+
+function runStrategy(youtubeId, strat, isForeground = false) {
+  const t0 = Date.now();
+  const cliTimeout = isForeground ? RESOLVE_TIMEOUT_MS : CLI_RESOLVE_TIMEOUT_MS;
+  const poolAttempt = tryResolveFromPool(youtubeId, strat, RESOLVE_TIMEOUT_MS, { foreground: isForeground });
+  const sourcePromise = poolAttempt
+    ? poolAttempt.then(
+        (rawUrl) => ({ rawUrl, via: 'pool' }),
+        // If a warm worker failed for a transient worker reason (not rate-limit),
+        // fall back once to concurrent CLI exec so foreground playback never suffers.
+        (err) => {
+          if (isRateLimitError(err?.message)) throw err;
+          return execStrategyCli(youtubeId, strat, cliTimeout);
+        }
+      )
+    : execStrategyCli(youtubeId, strat, cliTimeout);
+
+  return sourcePromise.then(({ rawUrl, via }) => {
+    const url = String(rawUrl || '').trim();
     if (url && url.startsWith('http')) {
       const ms = Date.now() - t0;
       recordResolveAttempt(strat.name, true, ms);
       ytRateLimitStreak = 0;   // R5(b):任何一次 resolve 成功 = IP 暫時冇事,退避歸零
       ytRateLimitedUntil = 0;  // 第二輪 #3:同時即時解除冷卻(背景即刻恢復,同上面註釋一致)
       ytRateLimitedBaseUntil = 0; // 第三輪 B1:base 一齊歸零,否則窗內 straggler 撞過之後背景成功,真人閘仲擋最多 ~25s
-      console.log(`[resolve] ok strategy=${strat.name} id=${youtubeId} ms=${ms}`);
-      return url;
+      console.log(`[resolve] ok via=${via} strategy=${strat.name} id=${youtubeId} ms=${ms}`);
+      return { url, ytdlp: { strategy: strat.name, fmt: strat.fmt, extra: strat.extra } };
     }
     throw new Error(`empty url (${strat.name})`);
   }).catch((e) => {
@@ -237,6 +368,9 @@ function runStrategy(youtubeId, strat) {
 }
 
 async function resolveViaYtDlp(youtubeId, opts = {}) {
+  if (resolverOverrideForTest) {
+    return resolverOverrideForTest(youtubeId, opts);
+  }
   // R5(b):真人播放只受 base 冷卻(最近一次撞 + 30s)管;背景/預取受指數冷卻管
   const gateUntil = opts.playbackRetry ? ytRateLimitedBaseUntil : ytRateLimitedUntil;
   if (Date.now() < gateUntil) {
@@ -250,18 +384,19 @@ async function resolveViaYtDlp(youtubeId, opts = {}) {
   // `rescued` = 唔係第一招贏,即係後備招(tv / default-any)真係救返呢一次。
   const resolveT0 = Date.now();
   const firstName = STRATEGIES[0].name;
+  const isFg = !!opts.foreground;
   if (RESOLVE_PARALLEL) {
     // §2a:tv + default 同時開跑,邊個先返有效 URL 用邊個。Promise.any 只喺全部
     // reject 先 reject,所以兩個都死先落去第三個順序後備。
     try {
-      const parUrl = await Promise.any([
-        runStrategy(youtubeId, STRATEGIES[0]),
-        runStrategy(youtubeId, STRATEGIES[1]),
+      const parRes = await Promise.any([
+        runStrategy(youtubeId, STRATEGIES[0], isFg),
+        runStrategy(youtubeId, STRATEGIES[1], isFg),
       ]);
       // parallel mode 贏家名分唔到(Promise.any 唔講邊個),記做 'parallel'。
       // 呢個 mode 預設關咗(RESOLVE_PARALLEL=1 先開),D-4 個窗口實際行順序路徑。
       recordResolveOutcome('parallel', Date.now() - resolveT0, firstName);
-      return parUrl;
+      return parRes;
     } catch (aggErr) {
       const hitRateLimit = (aggErr?.errors || []).some((e) => isRateLimitError(e?.message));
       if (hitRateLimit) {
@@ -269,35 +404,136 @@ async function resolveViaYtDlp(youtubeId, opts = {}) {
         console.warn(`⚠️ YouTube rate-limit/bot-check 偵測到(parallel)—— 全局冷卻 ${cdMs / 1000}s,唔再試第三個 strategy`);
         console.error(`❌ All yt-dlp strategies failed for ${youtubeId}`);
         recordResolveOutcome(null, Date.now() - resolveT0, firstName);
-        throw new Error(`All yt-dlp strategies failed for ${youtubeId}`);
+        const rlErr = new Error(`All yt-dlp strategies failed for ${youtubeId}`);
+        rlErr.rateLimitedHit = true;
+        throw rlErr;
       }
       try {
-        const lastUrl = await runStrategy(youtubeId, STRATEGIES[2]);
+        const lastRes = await runStrategy(youtubeId, STRATEGIES[2], isFg);
         recordResolveOutcome(STRATEGIES[2].name, Date.now() - resolveT0, firstName);
-        return lastUrl;
+        return lastRes;
       } catch (_) {}
       console.error(`❌ All yt-dlp strategies failed for ${youtubeId}`);
       recordResolveOutcome(null, Date.now() - resolveT0, firstName);
       throw new Error(`All yt-dlp strategies failed for ${youtubeId}`);
     }
   }
-  // 順序後備(RESOLVE_PARALLEL=0)—— 同舊版一模一樣,加埋 429 偵測即停。
-  for (const strat of STRATEGIES) {
+  // 順序後備(RESOLVE_PARALLEL=0)—— 加埋 429 偵測即停 + 真落架片唔落去 default 誤觸 VPN bot-check。
+  let sawRateLimit = false;
+  let sawNonRateLimitFailure = false;
+  const PERM_UNAVAIL_RE = /Video unavailable|Private video|This video has been removed|account associated with this video has been terminated/i;
+  for (let idx = 0; idx < STRATEGIES.length; idx++) {
+    const strat = STRATEGIES[idx];
     try {
-      const url = await runStrategy(youtubeId, strat);
+      const res = await runStrategy(youtubeId, strat, isFg);
       recordResolveOutcome(strat.name, Date.now() - resolveT0, firstName);
-      return url;
+      return res;
     } catch (e) {
-      if (isRateLimitError(e?.message)) {
-        const cdMs = armRateLimitCooldown();
-        console.warn(`⚠️ YouTube rate-limit/bot-check 偵測到 id=${youtubeId} strategy=${strat.name} —— 全局冷卻 ${cdMs / 1000}s,停晒呢次剩低嘅 strategy`);
+      const msg = String(e?.message || '');
+      if (isRateLimitError(msg)) {
+        // 只有第一招(主力免封鎖通道)本身都撞 rate-limit 先啟動全局冷卻;
+        // 如果前面 web_music/web_embedded 係因為條片本身冇格式/落架而跌落尾招 default 撞 VPN IP bot-check,唔好誤鎖全局!
+        if (!sawNonRateLimitFailure) {
+          sawRateLimit = true;
+          const cdMs = armRateLimitCooldown();
+          console.warn(`⚠️ YouTube rate-limit/bot-check 偵測到 id=${youtubeId} strategy=${strat.name} —— 全局冷卻 ${cdMs / 1000}s,停晒呢次剩低嘅 strategy`);
+        }
+        break;
+      }
+      sawNonRateLimitFailure = true;
+      // web_music 對非 Music 類別會報 Video unavailable,所以一定要落第 2 招 web_embedded;
+      // 但連 web_embedded(唔限類別)都報 Video unavailable / Private video,就係真死鏈,即停免白跑 default。
+      if (strat.name === 'web_embedded' && PERM_UNAVAIL_RE.test(msg)) {
         break;
       }
     }
   }
   console.error(`❌ All yt-dlp strategies failed for ${youtubeId}`);
   recordResolveOutcome(null, Date.now() - resolveT0, firstName);
-  throw new Error(`All yt-dlp strategies failed for ${youtubeId}`);
+  const finalErr = new Error(`All yt-dlp strategies failed for ${youtubeId}`);
+  if (sawRateLimit) finalErr.rateLimitedHit = true;
+  throw finalErr;
+}
+
+async function runResolveAndBuildEntry(youtubeId, { playbackRetry, foreground, forceRefresh = false }) {
+  if (foreground) markForegroundResolveStart();
+  try {
+    const { url, ytdlp } = await resolveViaYtDlp(youtubeId, { playbackRetry: !!playbackRetry, foreground: !!foreground });
+    const m4aUnavailable = isWebmAudioUrl(url);
+    const entry = {
+      url,
+      expiresAt: computeExpiresAt(url),
+      resolvedAt: Date.now(),
+      ytdlp,
+      ...(m4aUnavailable ? { m4aUnavailable: true } : {}),
+    };
+    const existing = cache.get(youtubeId);
+    const wouldDowngradeToWebm = existing && !isWebmAudioUrl(existing.url) && isPoisonedWebmEntry(entry);
+    if (!wouldDowngradeToWebm && (!existing || forceRefresh || entry.expiresAt >= existing.expiresAt || isPoisonedWebmEntry(existing))) {
+      cache.set(youtubeId, entry);
+      failCache.delete(youtubeId);
+      scheduleFlush();
+    }
+    return cache.get(youtubeId) || entry;
+  } finally {
+    if (foreground) markForegroundResolveEnd();
+  }
+}
+
+// Coalesces concurrent resolves per youtubeId, WITH foreground priority upgrade:
+// If a slow background resolve (`foreground: false`, e.g. Odely CFNetwork prefetch)
+// started 100ms earlier, an arriving foreground request (`hls.js` / `AppleCoreMedia`)
+// immediately races a warm foreground pool worker instead of waiting 11-18s on CLI!
+function startManagedResolve(youtubeId, { playbackRetry = false, foreground = false, forceRefresh = false } = {}) {
+  const isFg = !!foreground;
+  let settled = false;
+  let activeCount = 1;
+  let lastErr = null;
+  let resolveOuter;
+  let rejectOuter;
+
+  const state = {
+    isFg,
+    upgraded: false,
+    upgrade: null,
+    promise: new Promise((res, rej) => {
+      resolveOuter = res;
+      rejectOuter = rej;
+    }),
+  };
+
+  const finishResolve = (entry) => {
+    if (settled) return;
+    settled = true;
+    if (inFlight.get(youtubeId) === state) inFlight.delete(youtubeId);
+    resolveOuter(entry);
+  };
+
+  const finishReject = (err) => {
+    if (err?.rateLimitedSkip || !lastErr) lastErr = err;
+    activeCount--;
+    if (activeCount > 0 || settled) return;
+    settled = true;
+    if (inFlight.get(youtubeId) === state) inFlight.delete(youtubeId);
+    if (!lastErr?.rateLimitedSkip) failCache.set(youtubeId, Date.now() + FAIL_TTL_MS);
+    rejectOuter(lastErr);
+  };
+
+  runResolveAndBuildEntry(youtubeId, { playbackRetry, foreground: isFg, forceRefresh })
+    .then(finishResolve, finishReject);
+
+  if (!isFg) {
+    state.upgrade = () => {
+      if (settled || state.upgraded) return;
+      state.upgraded = true;
+      activeCount++;
+      runResolveAndBuildEntry(youtubeId, { playbackRetry: true, foreground: true })
+        .then(finishResolve, finishReject);
+    };
+  }
+
+  inFlight.set(youtubeId, state);
+  return state;
 }
 
 // opts.playbackRetry —— 淨係 routes/stream.js 嗰兩個「真人等緊出聲」嘅 call site
@@ -306,7 +542,13 @@ async function resolveViaYtDlp(youtubeId, opts = {}) {
 // /channelScan/backfillCore/admin preview)一律唔傳,行為同改之前一模一樣。
 export async function resolveAudioUrl(youtubeId, opts = {}) {
   const cached = cache.get(youtubeId);
-  if (cached && cached.expiresAt > Date.now()) return cached.url;
+  if (cached && cached.expiresAt > Date.now()) {
+    if (!isPoisonedWebmEntry(cached)) {
+      return opts.returnEntry ? cached : cached.url;
+    }
+    cache.delete(youtubeId);
+    evictBufferedChunk(youtubeId);
+  }
 
   // Known-dead recently? Fail immediately instead of paying ~6.4s to rediscover
   // the same dead link.
@@ -325,53 +567,31 @@ export async function resolveAudioUrl(youtubeId, opts = {}) {
     // failedUntil,即係又要再等 60 秒,唔會連環燒 yt-dlp。
   }
 
+  const isFg = !!opts.foreground;
   const pending = inFlight.get(youtubeId);
-  if (pending) return pending;
-
-  const promise = (async () => {
-    try {
-      const url = await resolveViaYtDlp(youtubeId, { playbackRetry: !!opts.playbackRetry });
-      cache.set(youtubeId, { url, expiresAt: computeExpiresAt(url) });
-      failCache.delete(youtubeId); // recovered — forget the old failure
-      scheduleFlush();
-      return url;
-    } catch (e) {
-      // 第三輪 B2:只有真正試過 YouTube 失敗先寫 failCache;冷卻期 fail-fast 跳過唔寫
-      //(否則換完 VPN 後 60s 內真人撳同一首會食 Known-bad,完全冇去試)。
-      if (!e?.rateLimitedSkip) failCache.set(youtubeId, Date.now() + FAIL_TTL_MS);
-      throw e;
-    } finally {
-      inFlight.delete(youtubeId);
+  if (pending) {
+    if (isFg && !pending.isFg && pending.upgrade) {
+      pending.upgrade();
     }
-  })();
+    const entry = await pending.promise;
+    return opts.returnEntry ? entry : entry.url;
+  }
 
-  inFlight.set(youtubeId, promise);
-  return promise;
+  const state = startManagedResolve(youtubeId, {
+    playbackRetry: !!opts.playbackRetry,
+    foreground: isFg,
+  });
+  const entry = await state.promise;
+  return opts.returnEntry ? entry : entry.url;
 }
 
 // §1c 保溫用:就算 cache 仲有效都強制 resolve 一次,拎條新 URL 原子換入 cache
 // (唔 bust 先 → 唔會有短暫「冇 entry」嘅空窗俾播放請求撞冷)。
 export async function refreshAudioUrl(youtubeId) {
   const pending = inFlight.get(youtubeId);
-  if (pending) return pending;
-  const promise = (async () => {
-    try {
-      const url = await resolveViaYtDlp(youtubeId);
-      cache.set(youtubeId, { url, expiresAt: computeExpiresAt(url) });
-      failCache.delete(youtubeId);
-      scheduleFlush();
-      return url;
-    } catch (e) {
-      // 第三輪 B2:只有真正試過 YouTube 失敗先寫 failCache;冷卻期 fail-fast 跳過唔寫
-      //(否則換完 VPN 後 60s 內真人撳同一首會食 Known-bad,完全冇去試)。
-      if (!e?.rateLimitedSkip) failCache.set(youtubeId, Date.now() + FAIL_TTL_MS);
-      throw e;
-    } finally {
-      inFlight.delete(youtubeId);
-    }
-  })();
-  inFlight.set(youtubeId, promise);
-  return promise;
+  if (pending) return (await pending.promise).url;
+  const state = startManagedResolve(youtubeId, { playbackRetry: false, foreground: false, forceRefresh: true });
+  return (await state.promise).url;
 }
 
 // §4 1-byte 預驗:向 googlevideo 發 Range 攞 1 byte,收到即棄(唔存)。
@@ -386,23 +606,87 @@ export async function refreshAudioUrl(youtubeId) {
 // 喺 warm 階段就會引爆現有嘅 bust + re-resolve 自癒鏈,唔使等用戶撞。
 // (同一個盲點喺 ops/lyrics/stream-healthcheck.sh 個 Layer B 都補咗。)
 const PREVERIFY_OFFSET = 2 * 1024 * 1024; // 2MiB —— 過咗「頭 1MiB」呢個病灶邊界
+export function getResolveMeta(youtubeId) {
+  const entry = cache.get(youtubeId);
+  if (!entry) return null;
+  const { itag, clen } = extractItagClen(entry.url);
+  return {
+    strategy: entry.ytdlp?.strategy || 'cached-unknown',
+    fmt: entry.ytdlp?.fmt || null,
+    extra: entry.ytdlp?.extra || null,
+    m4aUnavailable: !!entry.m4aUnavailable,
+    itag,
+    clen,
+  };
+}
+
 export async function preVerifyUrl(youtubeId, url) {
+  if (isForegroundMediaActive()) return url;
   try {
-    const r = await fetch(url, {
-      method: 'GET',
-      headers: { Range: `bytes=${PREVERIFY_OFFSET}-${PREVERIFY_OFFSET}` },
+    return await runWithPreemptibleBgSignal(10000, async (signal) => {
+      const candidates = buildMnFailoverCandidates(url);
+      let sawAuthDeny = false;
+      for (let idx = 0; idx < candidates.length; idx++) {
+        if (signal.aborted || isForegroundMediaActive()) return url;
+        const candUrl = candidates[idx];
+        const stepCtrl = new AbortController();
+        const onOuterAbort = () => { try { stepCtrl.abort(signal.reason); } catch (_) {} };
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+        const stepTimer = setTimeout(() => { try { stepCtrl.abort(new Error('preverify step timeout')); } catch (_) {} }, 3800);
+        if (stepTimer.unref) stepTimer.unref();
+        let r;
+        try {
+          r = await traceUpstreamMedia(
+            { source: 'preverify', youtubeId, retry: idx > 0, retryAttempt: idx > 0 ? idx : null, ytdlp: getResolveMeta(youtubeId) },
+            fetch,
+            candUrl,
+            {
+              method: 'GET',
+              headers: { Range: `bytes=${PREVERIFY_OFFSET}-${PREVERIFY_OFFSET}` },
+              signal: stepCtrl.signal,
+            }
+          );
+        } catch (_) {
+          continue;
+        } finally {
+          clearTimeout(stepTimer);
+          signal.removeEventListener('abort', onOuterAbort);
+        }
+        if (r.body) { try { await r.body.cancel(); } catch (_) {} }
+        // ⚠️ 416 = 成個檔案細過 2MiB(短歌 / 短講),**唔係** URL 死咗。
+        if (r.status === 206 || r.status === 200 || r.status === 416) {
+          if (idx > 0) promoteWorkingUrl(youtubeId, candUrl);
+          return candUrl;
+        }
+        if (r.status === 403 || r.status === 410) {
+          sawAuthDeny = true;
+          continue;
+        }
+        return url;
+      }
+      if (sawAuthDeny) {
+        if (isForegroundMediaActive() || isRateLimitCooldownActive()) return url;
+        const cur = cache.get(youtubeId);
+        // 啱啱新鮮 resolve 出嚟(<2 分鐘)而全節點仍 403 時,唔好即刻再打第二次 yt-dlp(防雙倍刺激風控)
+        if (cur?.resolvedAt && Date.now() - cur.resolvedAt < 2 * 60 * 1000) {
+          return url;
+        }
+        try {
+          return await refreshAudioUrl(youtubeId);
+        } catch (err) {
+          if (!err?.rateLimitedSkip && !err?.rateLimitedHit && !isRateLimitError(err?.message)) {
+            const latest = cache.get(youtubeId);
+            if (!latest || latest.expiresAt <= Date.now()) {
+              bustCache(youtubeId);
+            }
+          }
+          return url;
+        }
+      }
+      return url;
     });
-    if (r.body) { try { await r.body.cancel(); } catch (_) {} }
-    // ⚠️ 416 = 成個檔案細過 2MiB(短歌 / 短講),**唔係** URL 死咗。呢條分支唔寫
-    // 就會將所有短歌誤判做死鏈,每次 warm 都白白 bust + 重 resolve 一次。
-    if (r.status === 416) return url;
-    if (r.status === 403 || r.status === 410) {
-      bustCache(youtubeId);
-      return await resolveAudioUrl(youtubeId);
-    }
-    return url;
   } catch (_) {
-    return url; // 網絡問題唔當 URL 死;交返俾正式播放路徑處理
+    return url; // 網絡問題或被前台搶佔 abort 唔當 URL 死;交返俾正式播放路徑處理
   }
 }
 
@@ -412,6 +696,84 @@ export function bustCache(youtubeId) {
   // URL got rejected (403/410), which is an expiry, not a dead link — the next
   // attempt must be allowed to actually re-resolve.
   failCache.delete(youtubeId);
+}
+
+// Builds YouTube CDN (`googlevideo.com`) failover URLs from the signed URL's own
+// `mn=` backup PoP list (e.g. `mn=sn-qja5mc-54,sn-a5meknsd`). Hostname and
+// `fallback_count` are not part of `sparams`, allowing 0ms failover away from
+// congested/403 regional ISP GGC caches onto Google's tier-1 metro backbone PoPs
+// without re-running yt-dlp or changing VPN settings.
+export function buildMnFailoverCandidates(rawUrl, maxCandidates = 4) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return [];
+  const out = [s];
+  try {
+    const parsed = new URL(s);
+    const hostMatch = /^(rr\d+)---([a-z0-9-]+)\.googlevideo\.com$/i.exec(parsed.hostname);
+    if (!hostMatch) return out;
+    const origRr = hostMatch[1].toLowerCase();
+    const mnRaw = parsed.searchParams.get('mn') || '';
+    const mns = mnRaw
+      .split(',')
+      .map((x) => x.trim().toLowerCase())
+      .filter((x) => /^[a-z0-9-]+$/.test(x));
+    const seenHosts = new Set([parsed.hostname.toLowerCase()]);
+    const addCandidate = (rr, sn) => {
+      if (out.length >= maxCandidates) return;
+      const host = `${rr}---${sn}.googlevideo.com`;
+      if (seenHosts.has(host)) return;
+      seenHosts.add(host);
+      const u2 = new URL(s);
+      u2.hostname = host;
+      if (!u2.searchParams.has('fallback_count')) {
+        u2.searchParams.set('fallback_count', '1');
+      }
+      out.push(u2.toString());
+    };
+    for (const altSn of mns.slice(1)) {
+      for (const rr of [origRr, 'rr1', 'rr2', 'rr3']) {
+        addCandidate(rr, altSn);
+      }
+    }
+    if (mns[0] && origRr !== 'rr1') {
+      addCandidate('rr1', mns[0]);
+    }
+  } catch (_) {}
+  return out;
+}
+
+// Updates a cached entry's URL in-place when an `mn=` backup CDN PoP succeeds,
+// preserving object identity (WeakMap generation), TTL, and metadata so subsequent
+// HLS segment requests hit the fast healthy PoP directly on Try #0.
+export function promoteWorkingUrl(youtubeId, workingUrl) {
+  if (!youtubeId || !workingUrl) return;
+  const existing = cache.get(youtubeId);
+  if (!existing || existing.url === workingUrl) return;
+  existing.url = workingUrl;
+  scheduleFlush();
+}
+
+// Seeds the exact MP4 `ftyp+moov` init segment downloaded during HLS `.m3u8`
+// construction into `bufferCache` so AVPlayer's immediate `EXT-X-MAP` request
+// (`bytes=0-(initSize-1)`) is served from RAM in 1ms with zero upstream RTT.
+export function seedInitBufferFromHls(youtubeId, url, initBuf, totalLength) {
+  if (!youtubeId || !url || !initBuf || !initBuf.length || !totalLength) return;
+  const existing = bufferCache.get(youtubeId);
+  if (existing && existing.expiresAt > Date.now() && existing.url === url && existing.buf && existing.buf.length >= initBuf.length) {
+    return;
+  }
+  const bufCopy = Buffer.from(initBuf);
+  try { zeroFragmentedMp4Durations(bufCopy); } catch (_) {}
+  touchBufferEntry(youtubeId, {
+    url,
+    buf: bufCopy,
+    tailBuf: null,
+    tailOffset: null,
+    totalLength,
+    contentType: 'audio/mp4',
+    expiresAt: Date.now() + BUFFER_TTL_MS,
+  });
+  evictBufferCacheOverflow();
 }
 
 // ── IOS-NEXT-TRACK-PRELOAD-PLAN 方向3:warm 升級做真正 buffer ──────────
@@ -652,41 +1014,60 @@ function withWarmLock(fn) {
 // 幾個 MB headBuf 唔放),15s 夠成首詩歌用嘅 range 完成,長過就當佢死咗
 // (SECOND-PASS-REVIEW-20260820.md b2)。
 const WARM_FETCH_TIMEOUT_MS = 15000;
+// On ~106-131 KB/s VPN link, 12MB takes ~96s > 15s timeout (causing 100% timeout
+// + 30s VPN pipe starvation). 1MB (~65s of 128kbps m4a) completes in ~7.5s when
+// idle and aborts in <1ms if foreground playback starts.
+const BG_WARM_HEAD_BYTES = 1024 * 1024;
 
-async function fetchTailBuf(url, totalLength, headLen) {
-  if (!totalLength || headLen >= totalLength) return null;
+async function fetchTailBuf(url, totalLength, headLen, meta = {}) {
+  if (!totalLength || headLen >= totalLength || isForegroundMediaActive()) return null;
   try {
     const tailStart = Math.max(headLen, totalLength - TAIL_BYTES);
-    const tr = await fetch(url, {
-      method: 'GET',
-      headers: { Range: `bytes=${tailStart}-${totalLength - 1}` },
-      signal: AbortSignal.timeout(WARM_FETCH_TIMEOUT_MS),
+    return await runWithPreemptibleBgSignal(WARM_FETCH_TIMEOUT_MS, async (signal) => {
+      const tr = await traceUpstreamMedia(
+        { source: 'warm-tail', ...meta },
+        fetch,
+        url,
+        {
+          method: 'GET',
+          headers: { Range: `bytes=${tailStart}-${totalLength - 1}` },
+          signal,
+        }
+      );
+      if (tr.status === 200 || tr.status === 206) {
+        return { tailBuf: Buffer.from(await tr.arrayBuffer()), tailOffset: tailStart };
+      }
+      try { await tr.body?.cancel?.(); } catch (_) {}
+      return null;
     });
-    if (tr.status === 200 || tr.status === 206) {
-      return { tailBuf: Buffer.from(await tr.arrayBuffer()), tailOffset: tailStart };
-    }
-    try { await tr.body?.cancel?.(); } catch (_) {}
-  } catch (_) { /* 尾巴攞唔到唔緊要,頭截照用 */ }
+  } catch (_) { /* 尾巴攞唔到或被前台搶佔唔緊要,頭截照用 */ }
   return null;
 }
 
-const WARM_RETRY_DELAY_MS = 1200;
-async function fetchHeadWithRetry(url, capBytes = WARM_CAP_BYTES) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const r = await fetch(url, {
-        method: 'GET',
-        headers: { Range: `bytes=0-${capBytes - 1}` },
-        signal: AbortSignal.timeout(WARM_FETCH_TIMEOUT_MS),
-      });
-      if (r.status === 200 || r.status === 206) return r;
+async function fetchHeadPreemptible(url, capBytes = BG_WARM_HEAD_BYTES, meta = {}) {
+  if (isForegroundMediaActive()) return null;
+  try {
+    return await runWithPreemptibleBgSignal(WARM_FETCH_TIMEOUT_MS, async (signal) => {
+      const r = await traceUpstreamMedia(
+        { source: 'warm-head', ...meta, retry: false, retryAttempt: 0 },
+        fetch,
+        url,
+        {
+          method: 'GET',
+          headers: { Range: `bytes=0-${capBytes - 1}` },
+          signal,
+        }
+      );
+      if (r.status === 200 || r.status === 206) {
+        const buf = Buffer.from(await r.arrayBuffer());
+        return { r, buf };
+      }
       try { await r.body?.cancel?.(); } catch (_) {}
-      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, WARM_RETRY_DELAY_MS));
-    } catch (_) {
-      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, WARM_RETRY_DELAY_MS));
-    }
+      return null;
+    });
+  } catch (_) {
+    return null;
   }
-  return null;
 }
 
 // Phase 3b:durationSec 由 caller(routes/stream.js 個 POST /warm,佢本身已經
@@ -701,16 +1082,13 @@ async function fetchHeadWithRetry(url, capBytes = WARM_CAP_BYTES) {
 export async function warmBuffer(youtubeId, url, durationSec = null, onDequeue = null) {
   return withWarmLock(async () => {
     if (typeof onDequeue === 'function') { try { onDequeue(); } catch (_) {} }
+    if (isForegroundMediaActive()) return;
     try {
-      const isLong = typeof durationSec === 'number' && durationSec > LONG_TRACK_SECONDS;
-      // N5:pinned id 一律 head-only(4MB),唔理長度——熱池要慳記憶體
-      // (12 個 pinned × 4MB = 48MB,喺 64MB 嘅一半閘之內),普通歌都可以
-      // 攞成首(12MB)咁著數。
-      const isPinned = pinnedIds.has(youtubeId);
-      const capBytes = (isLong || isPinned) ? LONG_WARM_CAP_BYTES : WARM_CAP_BYTES;
-      const r = await fetchHeadWithRetry(url, capBytes);
-      if (!r) return;
-      const buf = Buffer.from(await r.arrayBuffer());
+      const capBytes = BG_WARM_HEAD_BYTES;
+      const meta = { youtubeId, ytdlp: getResolveMeta(youtubeId) };
+      const resHead = await fetchHeadPreemptible(url, capBytes, meta);
+      if (!resHead) return;
+      const { r, buf } = resHead;
       // STREAM-MIDTRACK-SILENCE-ROOTCAUSE-2026-08-12:呢截頭一定包住成個
       // moov(mvhd/tkhd/mdhd 實測喺 632 bytes 之內),喺存入 cache 之前就地修好,
       // 之後 getBufferedChunk() 攞返嚟嘅永遠係已修版本,唔使逐次 stream.js 補。
@@ -727,7 +1105,7 @@ export async function warmBuffer(youtubeId, url, durationSec = null, onDequeue =
       // 檔案大過 12MB cap,頭截冚唔到尾——補攞返最後 TAIL_BYTES,俾
       // AVFoundation 嘅尾巴 range probe(讀 duration/index)都有得命中記憶體。
       // 呢個 fetch 都排喺同一個 warm lock 入面,唔會加多一條*同時*嘅連線。
-      const tail = await fetchTailBuf(url, totalLength, buf.length);
+      const tail = await fetchTailBuf(url, totalLength, buf.length, meta);
       const tailBuf = tail ? tail.tailBuf : null;
       const tailOffset = tail ? tail.tailOffset : null;
 
@@ -823,7 +1201,7 @@ export async function adoptStreamedHead(youtubeId, url, buf, totalLength, conten
       // ⚠️ pinned id 呢度冇額外攔尾巴——同 warmBuffer() 一致(佢對 pinned
       // 都係無條件補尾),頭 4MB cap 已經係 Opus 揪出嗰個主缺口。
       const tail = (totalLength && cappedBuf.length < totalLength && !anyStreaming())
-        ? await fetchTailBuf(url, totalLength, cappedBuf.length)
+        ? await fetchTailBuf(url, totalLength, cappedBuf.length, { youtubeId, ytdlp: getResolveMeta(youtubeId) })
         : null;
       touchBufferEntry(youtubeId, {
         url,

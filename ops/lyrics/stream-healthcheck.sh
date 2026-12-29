@@ -40,6 +40,7 @@
 # (連續 fail<2 唔會郁手,詳見 STREAM-SELFHEAL-PLAN-20260905.md)。
 
 set -u
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LOG="$REPO/docs/SUPERVISION-LOG.md"
 STATE="$REPO/backend/data/stream-health-state.json"
@@ -153,8 +154,20 @@ if (( prev_fail0 >= 2 )) && (( (prev_fail0 + 1 - 2) % 12 != 0 )); then LIGHT=1; 
 if (( LIGHT == 1 )); then
   IDS_FIRST=("${IDS[1]}"); IDS_REST=("${IDS[0]}" "${IDS[@]:2}")
   YT_FIRST=("${YT_IDS[1]}"); YT_REST=("${YT_IDS[0]}" "${YT_IDS[@]:2}")
+  ROTATE_B=0
+elif [[ $HC_TEST -eq 0 && -z "${HC_LIGHT:-}" && "$prev_fail0" -eq 0 ]]; then
+  # 穩定健康期間(prod 且上一 tick 零失敗):Layer A 照驗晒 3 首(走 backend 快取零 YouTube 負擔),
+  # Layer B 先輪流直打 1 首(每 tick 輪換 0/1/2),嗰首一旦失敗即場補齊其餘 2 首——平時減省 67% 冷 yt-dlp 請求,出事零延遲。
+  IDS_FIRST=("${IDS[@]}"); IDS_REST=()
+  _rot=$(( ( $(date +%s) / 1800 ) % ${#YT_IDS[@]} ))
+  YT_FIRST=("${YT_IDS[$_rot]}"); YT_REST=()
+  for _i in "${!YT_IDS[@]}"; do
+    (( _i != _rot )) && YT_REST+=("${YT_IDS[$_i]}")
+  done
+  ROTATE_B=1
 else
   IDS_FIRST=("${IDS[@]}"); IDS_REST=(); YT_FIRST=("${YT_IDS[@]}"); YT_REST=()
+  ROTATE_B=0
 fi
 
 # ── Layer A:經 backend 攞頭 64KB ──────────────────────────────────
@@ -178,11 +191,67 @@ probe_a "${IDS_FIRST[@]}"
 mid=0; midfail=0; midcfg=0
 botcheckB=0; rfailB=0; b403=0   # 第二輪 #8:Layer B 嘅 bot-check stderr 命中數 / resolve-fail 數 / HTTP 403 數(寫入 state;selfheal/rules 形態④用)
 ytver="?"
+# 對齊 backend buildMnFailoverCandidates:第一站 googlevideo GGC 彈 403/timeout 時,自動試 URL 內置 mn= Google 主幹備用站
+curl_midrange_with_mn_failover() { # $1=url $2=range $3=timeout
+  local u="$1" rng="$2" to="$3" c alt
+  c=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$to" -r "$rng" "$u" 2>/dev/null)
+  if [[ "$c" == "206" || "$c" == "416" ]]; then echo "$c"; return 0; fi
+  if [[ "$c" == "403" || "$c" == "000" || -z "$c" ]]; then
+    while IFS= read -r alt; do
+      [[ -n "$alt" ]] || continue
+      local c2
+      c2=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -r "$rng" "$alt" 2>/dev/null)
+      if [[ "$c2" == "206" || "$c2" == "416" ]]; then echo "$c2"; return 0; fi
+      [[ -n "$c2" && "$c2" != "000" ]] && c="$c2"
+    done < <(/usr/bin/python3 - "$u" <<'PY' 2>/dev/null
+import re, sys, urllib.parse
+u = sys.argv[1].strip()
+p = urllib.parse.urlsplit(u)
+m = re.match(r'^(rr\d+)---([a-z0-9-]+)\.googlevideo\.com$', p.hostname or '', re.I)
+if not m: sys.exit(0)
+orig_rr = m.group(1).lower()
+q = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+mns = [x.strip().lower() for x in (q.get('mn', [''])[0]).split(',') if re.match(r'^[a-z0-9-]+$', x.strip().lower())]
+seen, out = {(p.hostname or '').lower()}, []
+def add(rr, sn):
+    if len(out) >= 3: return
+    h = f"{rr}---{sn}.googlevideo.com"
+    if h in seen: return
+    seen.add(h)
+    q2 = dict(q)
+    if 'fallback_count' not in q2: q2['fallback_count'] = ['1']
+    nq = urllib.parse.urlencode(q2, doseq=True)
+    out.append(urllib.parse.urlunsplit((p.scheme, h, p.path, nq, p.fragment)))
+for sn in mns[1:]:
+    for rr in (orig_rr, 'rr1', 'rr2', 'rr3'):
+        add(rr, sn)
+if mns and orig_rr != 'rr1':
+    add('rr1', mns[0])
+print('\n'.join(out))
+PY
+    )
+  fi
+  echo "$c"
+}
+
+ensure_pot_server() {
+  [[ $HC_TEST -eq 0 ]] || return 0
+  local pot_js="$HOME/.hymn-deploy/bgutil-pot-server/server/build/main.js"
+  [[ -f "$pot_js" ]] || return 0
+  if ! /usr/bin/python3 -c 'import socket,sys;s=socket.create_connection(("127.0.0.1",4416),0.5);s.close()' 2>/dev/null; then
+    ( cd "$(dirname "$(dirname "$pot_js")")" && nohup node "$pot_js" --port 4416 >>/tmp/hymn_bgutil_pot.log 2>&1 & ) 2>/dev/null
+    sleep 2
+    curl -s -m 20 -X POST http://127.0.0.1:4416/get_pot -H "Content-Type: application/json" -d '{"content_binding":"PG_J_0gsMXA"}' >/dev/null 2>&1 || true
+  fi
+}
+
 probe_b() {
+  ensure_pot_server
   local yid url code
   for yid in "$@"; do
     : > "${B_ERRF:-/dev/null}" 2>/dev/null
     url=$(run_capped_e "$RESOLVE_TIMEOUT" "$YTDLP" -f "bestaudio[ext=m4a]/bestaudio" \
+          -4 --extractor-args "youtube:player_client=web_music;skip=hls,translated_subs" \
           --get-url --no-playlist "https://www.youtube.com/watch?v=$yid" | head -1)
     if [[ "$url" != http* ]]; then
       midfail=$((midfail+1)); rfailB=$((rfailB+1)); detail="$detail B:$yid:resolve-fail"
@@ -196,7 +265,7 @@ probe_b() {
     if [[ $HC_TEST -eq 1 ]]; then   # 測試模式:唔直打 googlevideo,用 stub(預設固定 206)
       code=$(${HC_CDN_FETCH_CMD:-_hc_cdn_stub} "$url" "$MID_RANGE" 2>/dev/null)
     else
-    code=$(curl -s -o /dev/null -w "%{http_code}" --max-time "$TIMEOUT" -r "$MID_RANGE" "$url" 2>/dev/null)
+      code=$(curl_midrange_with_mn_failover "$url" "$MID_RANGE" "$TIMEOUT")
     fi
     say "  B $yid → HTTP ${code:-timeout} (mid-range)"
     case "$code" in
@@ -206,15 +275,80 @@ probe_b() {
     esac
   done
 }
+# ── Layer B 節流 + bot-check 退避(2026-12-15 Eric 批准)────────────────────────────
+# 背景:2026-12-15 10:27 事故 — 冇用戶聽歌,但 Layer B 每 30 分鐘經同一條 VPN 出口
+# 自動 resolve,YouTube 將呢個 exit IP 當機械人 challenge(10:57 escalate)。
+# 做法:①Layer B 預設每 4–6 小時一次(jitter,nextBAt 記 state;test 模式一律照跑)
+#       ②Layer A 失敗 / 上一 tick 唔健康 / backend log 見 bot-check 證據 → 即刻做
+#       ③一見 bot-check → Layer B 停 6 小時(botCooldownUntil),期間 healthy_b=0 保持警報
+# 未做:獨立出口 IP(要第二條 VPN/proxy,等 Eric 話有先接)。
+B_SKIP=0; B_COOLDOWN=0; B_SKIP_REASON=""
+now_b=$(date +%s)
+last_b=0; next_b=0; cooldown_until=0
+if [[ $HC_TEST -eq 0 ]]; then
+  _bstate="$(python3 - "$STATE" <<'BSPY'
+import json,sys
+try: d=json.load(open(sys.argv[1]))
+except Exception: d={}
+def g(k):
+    try: return int(d.get(k,0) or 0)
+    except Exception: return 0
+print("%d %d %d" % (g('lastBAt'), g('nextBAt'), g('botCooldownUntil')))
+BSPY
+)"
+  if [[ -n "$_bstate" ]]; then read -r last_b next_b cooldown_until <<< "$_bstate"; fi
+fi
+[[ "$last_b" =~ ^[0-9]+$ ]] || last_b=0
+[[ "$next_b" =~ ^[0-9]+$ ]] || next_b=0
+[[ "$cooldown_until" =~ ^[0-9]+$ ]] || cooldown_until=0
+botcheck_recent=0
+if [[ $HC_TEST -eq 0 && -r "${HEALTHCHECK_BACKEND_LOG:-/tmp/hymn_backend.log}" ]]; then
+  botcheck_recent="$(python3 "$REPO/ops/stream/stream-botcheck-count.py" "${HEALTHCHECK_BACKEND_LOG:-/tmp/hymn_backend.log}" 30 2>/dev/null)"
+  [[ "$botcheck_recent" =~ ^[0-9]+$ ]] || botcheck_recent=0
+fi
+if [[ $HC_TEST -eq 1 || "${HC_FORCE_B:-0}" == "1" ]]; then
+  :
+elif (( cooldown_until > now_b )); then
+  B_SKIP=1; B_COOLDOWN=1; B_SKIP_REASON="bot-cooldown $(( (cooldown_until - now_b) / 60 ))m"
+elif (( ok < 2 || prev_fail0 > 0 || botcheck_recent > 0 )); then
+  :
+elif (( last_b == 0 || (next_b > 0 && now_b >= next_b) )); then
+  :
+else
+  rem=0; (( next_b > now_b )) && rem=$(( (next_b - now_b) / 60 ))
+  B_SKIP=1; B_SKIP_REASON="throttled next=${rem}m"
+fi
+
 if [[ -x "$YTDLP" ]]; then
   ytver=$("$YTDLP" --version 2>/dev/null | tr -d '\n')
   [[ -z "$ytver" ]] && ytver="?"
-  probe_b "${YT_FIRST[@]}"
-  (( LIGHT == 1 && midfail == 0 )) && probe_b "${YT_REST[@]}"
+  if (( B_SKIP == 1 )); then
+    say "  B 跳過:$B_SKIP_REASON"
+  else
+    probe_b "${YT_FIRST[@]}"
+    if (( LIGHT == 1 && midfail == 0 )); then
+      probe_b "${YT_REST[@]}"
+    elif (( ROTATE_B == 1 && (midfail > 0 || mid == 0) )); then
+      probe_b "${YT_REST[@]}"
+    fi
+  fi
 else
   midcfg=${#YT_IDS[@]}
   detail="$detail B:no-binary($YTDLP)"
   say "  B 跳過:搵唔到 $YTDLP"
+fi
+
+# bot-check 一次 → Layer B 停 6 小時(prod only;test 唔寫)
+botcheck_alert=0
+if [[ $HC_TEST -eq 0 ]] && (( botcheckB > 0 )); then
+  cooldown_until=$(( now_b + 21600 ))
+  botcheck_alert=1
+elif [[ $HC_TEST -eq 0 ]] && (( B_SKIP == 0 && botcheckB == 0 && mid >= 2 )); then
+  cooldown_until=0
+fi
+if (( B_SKIP == 0 )) && [[ $HC_TEST -eq 0 ]]; then
+  last_b=$now_b
+  next_b=$(( now_b + 14400 + RANDOM % 7200 ))   # 4–6 小時 + jitter
 fi
 
 # ── 判定 ───────────────────────────────────────────────────────────
@@ -225,7 +359,11 @@ healthy_a=0; (( ok >= 2 )) && healthy_a=1
 healthy_b=0
 b_tested=$(( mid + midfail ))
 if (( b_tested == 0 )); then
-  healthy_b=1          # 一次都驗唔到 → 唔判死,靠 cfgerr tag 提人
+  if (( B_COOLDOWN == 1 )); then
+    healthy_b=0        # bot-check 冷卻期間冇驗 → 保持警報,唔好當健康
+  else
+    healthy_b=1        # 一次都驗唔到 → 唔判死,靠 cfgerr tag 提人
+  fi
 else
   (( mid >= 2 )) && healthy_b=1
   # 得一兩首驗到嘅情況(其餘 416):驗到嗰啲全部要過
@@ -266,7 +404,7 @@ ip_from=""; ip_to=""
 if [[ "$exit_ip" != "?" && -n "$prev_ip" && "$exit_ip" != "$prev_ip" ]]; then ip_from="$prev_ip"; ip_to="$exit_ip"; fi
 keep_ip="$prev_ip"; [[ "$exit_ip" != "?" ]] && keep_ip="$exit_ip"
 
-python3 - "$STATE" "$new_fail" "$ok" "$fail" "$mid" "$midfail" "$midcfg" "$ytver" "$keep_ip" "$ip_from" "$ip_to" "$botcheckB" "$rfailB" "$b403" "$healthy_b" <<'PY' 2>/dev/null
+python3 - "$STATE" "$new_fail" "$ok" "$fail" "$mid" "$midfail" "$midcfg" "$ytver" "$keep_ip" "$ip_from" "$ip_to" "$botcheckB" "$rfailB" "$b403" "$healthy_b" "$cooldown_until" "$last_b" "$next_b" "$B_SKIP" <<'PY' 2>/dev/null
 import json,sys,datetime
 now = datetime.datetime.now().isoformat(timespec='seconds')
 d = {'lastCheck': now,
@@ -274,6 +412,7 @@ d = {'lastCheck': now,
      'mid': int(sys.argv[5]), 'midFail': int(sys.argv[6]), 'midCfgErr': int(sys.argv[7]),
      'ytdlp': sys.argv[8]}
 d['botcheckB'] = int(sys.argv[12]); d['bResolveFail'] = int(sys.argv[13]); d['b403'] = int(sys.argv[14]); d['healthyB'] = int(sys.argv[15])
+d['botCooldownUntil'] = int(sys.argv[16]); d['lastBAt'] = int(sys.argv[17]); d['nextBAt'] = int(sys.argv[18]); d['bSkipped'] = int(sys.argv[19])
 if sys.argv[9]: d['exitIp'] = sys.argv[9]
 if sys.argv[10] and sys.argv[11]: d['ipChanged'] = {'from': sys.argv[10], 'to': sys.argv[11], 'at': now}
 json.dump(d, open(sys.argv[1],'w'), indent=1)
@@ -290,12 +429,12 @@ say "  → A ok=$ok fail=$fail | B mid=$mid midfail=$midfail cfgerr=$midcfg | ve
 # 寫警報嘅時機:①啱啱由健康變唔健康(第 1 次)②之後每 12 次連續失敗提一次
 #(2026-09-05:改成 30 分鐘一 tick 之後,每 4 次即係 2 個鐘一提,太密——會洗版;
 # 改做每 12 次 = 6 個鐘一提,同加密偵測前嘅節奏相若)③由唔健康返返 healthy 都報一次
-if (( healthy == 0 )) && { (( new_fail == 1 )) || (( new_fail % 12 == 0 )); }; then
+if (( healthy == 0 )) && { (( new_fail == 1 )) || (( new_fail % 12 == 0 )) || (( botcheck_alert == 1 )); }; then
   {
     echo ""
     if (( healthy_a == 0 && healthy_b == 0 )); then
       echo "- 🔴 **串流健康警報 $(ts)** — **兩層都失敗**(連續第 $new_fail 次)。Layer A(經 backend 頭 64KB)${#IDS[@]} 首得 $ok 首 206;Layer B(直打 googlevideo,64KB @ 2MiB)得 $mid 首 206。yt-dlp=$ytver。實際:$detail"
-    elif (( healthy_a == 1 && healthy_b == 0 )) && (( midfail > 0 && rfailB == midfail && mid == 0 )) && (( botcheckB >= 1 )); then
+    elif (( healthy_a == 1 && healthy_b == 0 )) && (( midfail > 0 && botcheckB >= 1 && rfailB >= b403 )) && { (( rfailB == midfail && mid == 0 )) || (( botcheckB >= 2 )); }; then
       # 第二輪 #9:Layer B 全部 resolve-fail 且 stderr 有 bot-check/429 證據 → 唔係 1MiB 病,係出口 IP 被擋(換 yt-dlp 無用)。只改文字,探測判斷不變。
       echo "- 🔴 **串流健康警報 $(ts)** — ⚠️ 出口 IP 疑被 YouTube bot-check/429(換 yt-dlp 無用,要換 VPN server):Layer A(經 backend)$ok/${#IDS[@]} 首過,但 Layer B 直打 resolve 全部失敗($rfailB/$midfail resolve-fail,其中 $botcheckB 次 stderr 含 bot-check/429;連續第 $new_fail 次)。實際:$detail"
       echo "  **唔好先查 yt-dlp 版本**;要 Eric 人手換 NordVPN server(唔同城市嘅 US server)。yt-dlp 現役 \`$ytver\`。"

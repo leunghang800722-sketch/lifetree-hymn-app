@@ -10,11 +10,10 @@
 // 逐個操作一行 JSON,寫入失敗淨係 console.error,唔 fail 個 request
 // (得 Eric 一個 admin,audit 係追溯用,可用性行先)。
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const AUDIT_LOG_PATH = path.join(__dirname, '..', 'logs', 'admin-audit.log');
+export const AUDIT_LOG_PATH = path.join(storageRoot, 'logs', 'admin-audit.log');
 
 // logs/ 開出嚟預設 755,要 700(同 backupUsersDb.js 一致做法)—— mkdirSync
 // 帶 mode 淨係對「新建」有效,已經存在嘅目錄要額外 chmodSync 先保證到 700。

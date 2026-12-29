@@ -16,16 +16,34 @@
 // Usage: node scripts/checkDeadLinks.js [--limit N] [--delay MS] [--ids 1,2,3]
 
 import { openDb, saveDb, query, sleep, DB_PATH, acquireDbLock, releaseDbLock } from '../lib/hymnDb.js';
-import { resolveAudioUrl } from '../lib/resolveAudio.js';
+import { resolveAudioUrl, __rateLimitStateForTest } from '../lib/resolveAudio.js';
+
+const RATE_LIMIT_MSG_RE = /HTTP Error 429|Too Many Requests|Sign in to confirm you.{0,3}re not a bot|rate-limited/i;
+function isCurrentlyRateLimited(err) {
+  if (err?.rateLimitedHit || err?.rateLimitedSkip || RATE_LIMIT_MSG_RE.test(String(err?.message || ''))) {
+    return true;
+  }
+  try {
+    const st = typeof __rateLimitStateForTest === 'function' ? __rateLimitStateForTest() : null;
+    return !!(st && Number(st.until) > Date.now());
+  } catch (_) {
+    return false;
+  }
+}
 
 const arg = (flag, dflt) => {
   const i = process.argv.indexOf(flag);
   return i > -1 && process.argv[i + 1] ? process.argv[i + 1] : dflt;
 };
 
-const LIMIT = Number(arg('--limit', 150));
-const DELAY_MS = Number(arg('--delay', 3000));
+const RAW_LIMIT = Number(arg('--limit', 45));
+const RAW_DELAY_MS = Number(arg('--delay', 5000));
 const ONLY_IDS = arg('--ids', null);
+// 共享 VPN IP 保護:即使 launchd plist 傳舊嘅 --limit 150 --delay 3000,自動夜間模式亦強制收緊至最多 45 首、每首間隔 >=5s
+const MAX_AUTO_LIMIT = Number(process.env.DEADLINK_MAX_LIMIT || 45);
+const MIN_AUTO_DELAY_MS = Number(process.env.DEADLINK_MIN_DELAY_MS || 5000);
+const LIMIT = ONLY_IDS ? RAW_LIMIT : Math.min(RAW_LIMIT, MAX_AUTO_LIMIT);
+const DELAY_MS = ONLY_IDS ? RAW_DELAY_MS : Math.max(RAW_DELAY_MS, MIN_AUTO_DELAY_MS);
 const DEAD_AFTER = 3; // consecutive failures, each on a different day
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -76,15 +94,26 @@ async function runCheck() {
   }
 
   console.log(`[${today()}] checking ${targets.length} songs @ ${DELAY_MS}ms apart, concurrency 1`);
-  let ok = 0, failed = 0, newlyDead = 0, revived = 0;
+  let ok = 0, failed = 0, newlyDead = 0, revived = 0, abortedOnRateLimit = false;
 
   for (const t of targets) {
     let alive = false;
+    let rateLimited = false;
     try {
       const url = await resolveAudioUrl(t.youtube_id);
       alive = !!(url && url.startsWith('http'));
-    } catch (_) {
+    } catch (err) {
       alive = false;
+      if (isCurrentlyRateLimited(err)) {
+        rateLimited = true;
+      }
+    }
+
+    // 撞正 YouTube IP bot-check / 429 時:唔可以將無辜正常歌累加 fail_streak 判死,亦唔可以繼續硬撞剩低過百首!
+    if (rateLimited) {
+      abortedOnRateLimit = true;
+      console.warn(`[${today()}] ⚠️ 偵測到 YouTube bot-check/rate-limit (id=${t.id} ${t.youtube_id})，不計入死鏈 fail_streak 並即刻中止今晚剩餘掃描以保護出口 IP`);
+      break;
     }
 
     // ⚠️ 2026-08-01 Opus 5 驗收 MEMBERSHIP-PHASE2-ADMIN-PLAN 揪出嘅範圍性問題:
@@ -118,7 +147,7 @@ async function runCheck() {
   saveDb(db);
 
   const tot = query(db, `SELECT status, COUNT(*) c FROM hymns_all GROUP BY status`);
-  console.log(`[${today()}] done: ${ok} ok, ${failed} failed, ${newlyDead} newly dead, ${revived} revived`);
+  console.log(`[${today()}] done: ${ok} ok, ${failed} failed, ${newlyDead} newly dead, ${revived} revived${abortedOnRateLimit ? ' (stopped early on rate-limit)' : ''}`);
   console.log(`[${today()}] library: ${JSON.stringify(tot)}`);
   console.log(`[${today()}] wrote ${DB_PATH}`);
   db.close();

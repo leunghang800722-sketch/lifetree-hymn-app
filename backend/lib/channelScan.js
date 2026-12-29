@@ -23,8 +23,8 @@
 // 俾兩個 schema 完全唔同嘅 caller 共用。
 
 import fs from 'fs';
+import { storageRoot } from './storageRoot.js';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import {
   listChannelVideos, isCompilation, isNonWorship, isInSongDurationBand,
   passesTitlePositiveSignal, isDiscoverCoolingDown, recordDiscoverFailure,
@@ -48,7 +48,7 @@ const jitter = (base) => Math.round(base * (0.7 + Math.random() * 0.9));
 // 呢個唔係目錄對照嘅原意,所以做法係:catalog match ⇒ 額外開一條路(略過
 // isCompilation/isNonWorship + contentGate 標題訊號),原本嘅 duration+title
 // 路徑完全唔郁,兩條路 OR 埋一齊。
-const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'data', 'album-backfill');
+const DATA_DIR = path.join(storageRoot, 'data', 'album-backfill');
 const catalogCache = new Map();
 
 function loadCatalogAllowlist(filename) {
